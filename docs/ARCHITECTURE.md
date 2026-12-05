@@ -286,6 +286,11 @@ stateDiagram-v2
 │   └── <name>/screenshots/    NN.png of a screenshots script, overwritten on rerun (decision 73)
 ├── voices/*                   extra voices for the active TTS provider (Piper: *.onnx + .json, FR-016)
 └── .screencaster/
+    ├── <name>/                one folder per task made by create_demo (decision 88)
+    │   ├── schema/<name>.yaml     the script; its default outputDir is ../output
+    │   ├── output/            <name>.<lang>.<ts>.mp4, never overwritten; <name>/screenshots/NN.png
+    │   └── helpers/*          mock environments and card pictures; Claude writes and runs them
+    ├── helpers/*              helpers shared by several tasks (optional)
     ├── jobs.db                MCP only
     ├── render.lock
     └── tmp/<runId>/<lang>/    clips, video, cards, out.mp4
@@ -294,6 +299,7 @@ stateDiagram-v2
 - Every path in a demo resolves against the demo file's folder and must stay inside the working directory (Decision 62).
 - `runId` is the job UUID (MCP) or a random ID (CLI). The temp dir is removed on success and on abort.
 - MCP startup removes stale `tmp/*`, only while it holds the render lock (§6.3).
+- A task folder is named like the script's `name`; `tmp`, `helpers` and `manual` are not task names (`renderer.taskOf` and `Prepare`, decision 88). Scripts outside `.screencaster/<task>/schema/` (such as `demos/*.yaml`) keep the default `output` next to them. Screencaster never starts a helper.
 - `.screencaster/` belongs in the project's `.gitignore`.
 
 ## 12. Docker image
@@ -388,9 +394,8 @@ Numbering continues the PRD Decisions Log (last: 43). 44–55, 58–60, 62–64,
 | 85 | `.screencaster/` is created/secured `0700`, `jobs.db` (+`-wal`/`-shm`) `0600`; a chmod failure refuses to start rather than warn, with an error naming the exact `chown`. `jobs.script` is set to `NULL` once a job reaches a terminal status (`Finish` or `Recover`'s interrupted failure); the row stays (BR-007). Security audit M4 | Strip cookies before storing; warn instead of fail on a chmod failure | Stripping breaks a queued job surviving a restart (the snapshot is read again then); warning instead of failing leaves a secret-bearing file world- or group-readable with no further signal. |
 | 86 | Releases: `release.yml` refuses any ref but `refs/heads/main`, runs `go vet -tags e2e ./...` and `go test -race ./...` before building, and publishes `dist/SHA256SUMS` alongside the binaries and wrapper. Every `uses:` in `ci.yml`/`release.yml` is a 40-hex SHA with a `# vX.Y.Z` comment; every `FROM` of a public image in both Dockerfiles carries `@sha256:`; `runtime-base` ends `USER 65532:65532`. Security audit M5/M6/M7/M8 | Build provenance attestations; pin apt packages too | Attestations are a larger, separate effort (out of scope); apt packages (Chromium's system deps, ffmpeg) have no equivalent of Playwright's or Piper's fixed-URL pins to check against, so pinning them is tracked as known debt instead. |
 | 87 | Subtitles ship as one soft `mov_text` track per MP4, built from an ASS file (so ffmpeg's own SRT→mov_text converter carries the Default style's font, size, colour and background), not burned in; off unless the script sets `subtitles`, like `intro`/`outro` (decision 81) | Burn-in (`drawtext`/`subtitles` ffmpeg filters, needs libass or a bundled font); a sidecar `.srt`/`.ass` file; plain SRT with no style | Plays in any player that reads embedded tracks, with no new native or image dependency; matches issue #5's "ship as a soft track" option; a sidecar needs a second BR-006 naming concern and a player that reads it. |
-
-| 82 | Subtitles ship as one soft `mov_text` track per MP4, built from an ASS file (so ffmpeg's own SRT→mov_text converter carries the Default style's font, size, colour and background), not burned in; off unless the script sets `subtitles`, like `intro`/`outro` (decision 81) | Burn-in (`drawtext`/`subtitles` ffmpeg filters, needs libass or a bundled font); a sidecar `.srt`/`.ass` file; plain SRT with no style | Plays in any player that reads embedded tracks, with no new native or image dependency; matches issue #5's "ship as a soft track" option; a sidecar needs a second BR-006 naming concern and a player that reads it. |
->>>>>>> e92bff6 (Add soft mov_text subtitle track (FR-021))
+| 88 | A demo made by `create_demo` lives in `.screencaster/<name>/{schema,output,helpers}`. `renderer.taskOf(workDir, demoDir)` recognises `<work>/.screencaster/<task>/schema` by path text; `Prepare` then defaults `outputDir` to `../output` and rejects a `name` that differs from the folder and the folders `tmp`, `helpers`, `manual` (`/name` errors). Every other script keeps the default `output`. `existingDemos` also reads `.screencaster/*/schema/*.yaml`. Helpers are files only: Claude writes and runs them, no script key, no new port | `task:` key in the script; prompt writes `outputDir` each time; new default for every script; screencaster starts helpers | The folder already states the task, so no second source of truth; `demos/` keeps working; `tmp` is emptied at MCP start, so it cannot be a task. A script copied out of `schema/` changes its default output folder; an explicit `outputDir` always wins. |
+| 89 | The guided creation flow (interview, one question per call, then a storyboard approved before the first render) is text in the embedded prompt `internal/adapters/mcpserver/create_demo.md`; the server only serves it, with `{{description}}` filled in. No new tool, parameter, script key or package | A server-side state machine for the interview; a client-side skill; approving the YAML | One source of truth that reaches every MCP user and is tested by the prompt test; the questions need the client's `AskUserQuestion`, which the server cannot call. Amends PRD decision 42 and BR-005. |
 
 ## 17. Open items for spikes
 

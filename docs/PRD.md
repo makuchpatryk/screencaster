@@ -52,8 +52,8 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 - **Applies to:** Every render.
 - **Exceptions:** None.
 
-### BR-005: No review gate
-- **Rule:** A successfully rendered MP4 is final. No approval step exists. The developer reviews by watching the video and requests changes via chat.
+### BR-005: No review gate on the output
+- **Rule:** A successfully rendered MP4 is final. The only approval is the storyboard of a guided creation (BP-004), given before the first render; the script (YAML) is never submitted for approval. The developer reviews by watching the video and requests changes via chat.
 - **Applies to:** Outputs.
 - **Exceptions:** None.
 
@@ -92,7 +92,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 ### BP-001: Create a demo via chat
 1. Developer writes a natural-language description in Claude Code (e.g. "show how to create a project and invite a user").
 2. Claude Code explores the running app with the `explore_page` tool (UF-003) to find real selectors.
-3. Claude Code writes `demos/<demo>.yaml` following the schema embedded in the `render_video` tool description. If the developer asked for Polish, it sets `languages: [en, pl]`.
+3. Claude Code writes `.screencaster/<demo>/schema/<demo>.yaml` following the schema embedded in the `render_video` tool description (decision 88). If the developer asked for Polish, it sets `languages: [en, pl]`.
 4. Claude Code calls `render_video` with the script path (optionally `languages`) and receives a job ID, or a validation error to fix and retry.
 5. Claude Code polls `get_render_status` until the status is `succeeded` or `failed`.
 6. On `succeeded`, Claude Code reports the MP4 path(s). On `failed`, it reports the failing step, fixes the YAML and re-submits.
@@ -114,9 +114,9 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 ### BP-004: Guided creation via slash command
 1. Developer runs `/mcp__screencaster__create_demo [description]` in Claude Code.
 2. Claude Code calls `get_options` to learn the installed voices, defaults and existing demo names.
-3. Claude Code asks the developer, in a single message, only what the description does not already answer: languages, voice per selected language, audience, title.
-4. Claude Code explores the app (`explore_page`), writes the YAML with the answers (`languages`, `voices`, `meta`), and runs BP-001 steps 4–6.
-- **Exceptions:** No description given → Claude Code first asks what the demo should show. No approval of the YAML is requested (BR-005).
+3. Claude Code interviews the developer, one question per call with a recommended answer, only on what the description does not already answer: topic and goal, audience, length, the app's address and login, languages and a voice per language, audio and subtitles, start and end cards and their picture, what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared with other demos.
+4. Claude Code explores the app (`explore_page`), shows a storyboard (scenes, narration, seconds) that the developer approves or changes, writes the YAML with the answers (`languages`, `voices`, `meta`) to `.screencaster/<name>/schema/<name>.yaml`, writes any mock environment into `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`) and starts it, and runs BP-001 steps 4–6, stopping the mock when the job ends.
+- **Exceptions:** No description given → the first question is what the demo should show. Nothing renders before the storyboard is approved; the YAML is never submitted for approval (BR-005).
 - **Related rules:** BR-002, BR-005, BR-011.
 
 ## 7. Assumptions & Risks
@@ -195,16 +195,20 @@ None identified by user.
 
 ### UF-004: Guided creation
 1. Developer types `/mcp__screencaster__create_demo invite a user to a project`.
-2. Claude Code calls `get_options`, then asks one message of questions, each with a marked default:
-   - languages (EN selected; any language with an installed voice is optional),
-   - voice for each selected language (installed voices),
+2. Claude Code calls `get_options`, then interviews the developer one question at a time, each with a recommended answer:
+   - topic and goal (a title is proposed from it),
    - audience (release notes / sales / marketing),
-   - title (proposed from the description),
-   - the app's base URL and, if it needs a login, the storage state (cookies and localStorage).
-3. Developer answers, or replies "defaults" to accept all.
-4. Claude Code explores the app, writes the script, renders, and reports the MP4 path(s).
+   - length,
+   - the app's address and, if it needs a login, the storage state (cookies and localStorage),
+   - languages (EN selected; any language with an installed voice is optional) and a voice for each,
+   - audio (narration yes or no) and subtitles,
+   - start and end cards, and their picture (the developer's, or generated),
+   - what to show and what to avoid.
+3. Developer answers each question, or replies "defaults" to accept the recommended answer for the rest.
+4. Claude Code explores the app and shows a storyboard (title, audience, length, languages, audio, cards, numbered scenes with narration and seconds). The developer approves it or asks for changes.
+5. After approval Claude Code writes the script, renders, and reports the MP4 path(s).
 - **Error states:** No voice installed for a requested language → Claude Code reports it and offers the languages that have voices.
-- **Empty states:** No description passed → Claude Code asks what the demo should show before the other questions.
+- **Empty states:** No description passed → the first question is what the demo should show.
 
 ## 12. Functional Requirements
 
@@ -214,7 +218,7 @@ None identified by user.
 - **Inputs / validation:** Top-level script fields:
   - `baseUrl` (string, required, absolute http/https URL; e.g. `http://host.docker.internal:3000`)
   - `storageState` (object, optional; Playwright's storage state: `cookies` and `origins` with `localStorage`, defined in the schema; omit for a fresh, logged-out session; it holds secrets, so the script stays out of git)
-  - `outputDir` (string, optional, relative to the demo file's folder and inside the working dir, default `output`, so the videos of `demos/x.yaml` land in `demos/output/`)
+  - `outputDir` (string, optional, relative to the demo file's folder and inside the working dir, default `output`, so the videos of `demos/x.yaml` land in `demos/output/`; for a script in `.screencaster/<task>/schema/` the default is `../output`, so its videos land in `.screencaster/<task>/output/`, decision 88)
   - `intro`, `outro` (optional; omitted or `false` for no card, `true` or `{}` for the built-in card, or an object `{image?, title?, subtitle?, durationMs?}`; see FR-009). `image` is a path to a PNG or JPEG, relative to the demo file's folder and inside the working dir
   - `voices` (object, optional; keys are language codes, values are Piper voice names; built-in defaults: `en` → `en_US-ryan-high`, `pl` → `pl_PL-darkman-medium`)
   - `subtitles` (optional; omitted or `false` for no soft subtitle track, `true` or `{}` for the built-in style, or an object `{font?, size?, color?, background?}`; see FR-021)
@@ -224,12 +228,14 @@ None identified by user.
   - Given a script without `voices`, when rendering `en`, then the audio uses `en_US-ryan-high`; when rendering `pl`, then it uses `pl_PL-darkman-medium`.
   - Given a work dir that holds only the demo file, when a public site is rendered, then it succeeds with no storageState.
   - Given `demos/x.yaml` with no `outputDir`, when it renders, then the MP4 is in `demos/output/`.
+  - Given `.screencaster/x/schema/x.yaml` with no `outputDir`, when it renders, then the MP4 is in `.screencaster/x/output/`; with `outputDir: videos` it is in `.screencaster/x/schema/videos/`.
+  - Given `intro.image: ../helpers/logo.png` in `.screencaster/x/schema/x.yaml` and that file in `.screencaster/x/helpers/`, when it renders, then the card uses that picture.
 
 ### FR-002: Script schema & validation
 - **Implements:** BR-001, BR-002, BR-010
 - **Description:** The system must parse the YAML script and validate it against a JSON Schema file (`internal/domain/script/script.schema.json`, embedded with `go:embed` in that package and so compiled into both binaries) using `santhosh-tekuri/jsonschema`, before any browser or TTS work.
 - **Inputs / validation:**
-  - `name` (string, required, `^[a-z0-9-]{1,64}$`; used in output filenames)
+  - `name` (string, required, `^[a-z0-9-]{1,64}$`; used in output filenames). For a script in `.screencaster/<task>/schema/` it must equal `<task>` (`/name: name must equal its task folder: <task>`), and `<task>` must not be `tmp`, `helpers` or `manual` (`/name: task folder name is reserved: <task>`): `tmp` is emptied at MCP start, `helpers` is the shared helpers folder, `manual` is a scratch folder (decision 88)
   - `type` (`video` | `screenshots`, optional, default `video`; a screenshots script writes PNGs, FR-020)
   - `baseUrl` (string, required), `storageState` (object, optional), `outputDir` (string, optional): see FR-001
   - `languages` (array, optional, lowercase ISO 639-1 codes such as `en`, `pl`, `de`; default `["en"]`; overridable per render, BR-002)
@@ -413,7 +419,7 @@ None identified by user.
   - **Output:** `{ languages, audiences, existingDemos }`:
     - `languages` is `[{ code, selectedByDefault, defaultVoice, voices }]` for `en`, `pl` and every other language that has at least one installed voice. A voice's language code is the part of its name before the first `_` (`pl_PL-darkman-medium` → `pl`). `voices` lists the Piper voices for that language found in the image and in `/work/voices`. `defaultVoice` is resolved per BR-011 (built-in only), or `null` if none.
     - `audiences` is `["release-notes", "sales", "marketing"]`.
-    - `existingDemos` is the `name` of every valid `demos/*.yaml` (invalid files are skipped).
+    - `existingDemos` is the `name` of every valid `demos/*.yaml` and `.screencaster/*/schema/*.yaml` (invalid files are skipped).
 - **Edge cases:** `en` and `pl` always appear; one with no installed voice has `voices: []`.
 - **Acceptance criteria:**
   - Given the stock image, when called, then `en` lists `en_US-ryan-high` as `defaultVoice`, `pl` lists `pl_PL-darkman-medium`, and only `en` has `selectedByDefault: true`.
@@ -424,14 +430,15 @@ None identified by user.
 - **Implements:** BP-004
 - **Description:** The `screencaster-mcp` server must expose an MCP prompt named `create_demo` (shown in Claude Code as `/mcp__screencaster__create_demo`) with one optional string argument `description`. The prompt text must instruct Claude Code to:
   1. call `get_options`;
-  2. ask the developer in one message, skipping anything the description already answers: languages (default EN), a voice for each selected language (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audience, and a title (proposed from the description). Replying "defaults" accepts all defaults;
+  2. interview the developer, one question per call (`AskUserQuestion`, 2-4 options, recommended first), skipping anything the description already answers and never guessing, in this order: topic and goal (first when there is no description), audience, length, the app's address and login, languages (default EN) and a voice for each (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audio (narration yes or no) and subtitles, start and end cards, the card picture (the developer's file or a generated one), what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared. Replying "defaults" accepts the recommended answer for the remaining questions; a client without `AskUserQuestion` gets the same questions one per message;
   3. explore the app with `explore_page`;
-  4. write `demos/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, choosing a `name` not in `existingDemos`;
-  5. call `render_video`, poll `get_render_status`, and report the output paths;
-  6. not ask for approval of the YAML before rendering (BR-005);
-  7. ask what the demo should show if no description was given.
+  4. write the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds) and ask `Approve and build` or `Change something` before the first render; on a change, update it and ask again; render only after approval;
+  5. write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, choosing a `name` not in `existingDemos` and not `tmp`, `helpers` or `manual`; put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
+  6. call `render_video`, poll `get_render_status`, and report the output paths;
+  7. never show the YAML for approval (BR-005): the developer approves the storyboard and reviews the video.
 - **Acceptance criteria:**
   - Given `prompts/get` for `create_demo` with `description: "invite a user"`, when called, then the returned messages include the description and instructions 1–7.
+  - Given `prompts/get` for `create_demo`, when called, then the text asks the interview questions one per call in the order of instruction 2, requires the storyboard approval before the first `render_video`, and says to ask the same questions one per message when `AskUserQuestion` is unavailable.
   - Given `prompts/list`, when called, then `create_demo` is listed.
 
 ### FR-020: Screenshots
@@ -481,7 +488,7 @@ None identified by user.
 | script | TEXT | no | the YAML as validated by `render_video` | the job renders these bytes, not the file at run time; `NULL` in rows from before the column (fail with `job has no script snapshot`) and also once the job reaches `succeeded` or `failed` — the row itself is kept forever (BR-007), only the snapshot (which may carry a `storageState` with live cookies) is blanked at that point (security audit M4) |
 
 ### Files (no DB)
-- `demos/*.yaml` (scripts, each with its own target settings), `<outputDir>/*.mp4` (default `demos/output/` for `demos/x.yaml`), and for a screenshots script `<outputDir>/<name>/screenshots/NN.png` (FR-020).
+- `demos/*.yaml` and `.screencaster/<name>/schema/<name>.yaml` (scripts, each with its own target settings; the second form is what `create_demo` writes, with the task's `helpers/` next to it), `<outputDir>/*.mp4` (default `demos/output/` for `demos/x.yaml`, `.screencaster/<name>/output/` for a task script), and for a screenshots script `<outputDir>/<name>/screenshots/NN.png` (FR-020).
 - **Relations:** One job → zero or more MP4 files (one per selected language), or the PNGs of a screenshots script.
 - **Retention / deletion:** Forever; manual deletion only (BR-007).
 
@@ -648,6 +655,8 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 | 85 | `.screencaster/` and `jobs.db` get restrictive permissions, fail closed on a chmod error; a job's script snapshot is cleared once terminal. Security audit M4. See ARCHITECTURE.md §16 decision 85. | Strip cookies instead; warn instead of fail | User choice: keeps queued-job recovery working; no silent weak permissions. |
 | 86 | `release.yml` is gated to `main`, runs vet/tests first, and publishes `SHA256SUMS`; actions and base images are pinned by SHA/digest; the runtime image is non-root by default. Security audit M5/M6/M7/M8. See ARCHITECTURE.md §16 decision 86. | Build provenance attestations | Attestations are a larger, separate effort; out of scope here. |
 | 87 | Subtitles ship as one soft `mov_text` track per MP4, built from an ASS file (so ffmpeg's own SRT→mov_text converter carries the Default style's font, size, colour and background), not burned in; off unless the script sets `subtitles`, like `intro`/`outro` (decision 81) | Burn-in (`drawtext`/`subtitles` ffmpeg filters, needs libass or a bundled font); a sidecar `.srt`/`.ass` file; plain SRT with no style | Plays in any player that reads embedded tracks, with no new native or image dependency; matches issue #5's "ship as a soft track" option; a sidecar needs a second BR-006 naming concern and a player that reads it. |
+| 88 | A demo made by `create_demo` lives in `.screencaster/<name>/{schema,output,helpers}`: the script in `schema/`, videos in `output/`, mock environments and card pictures in `helpers/` (shared helpers in `.screencaster/helpers/`). A script in `.screencaster/<task>/schema/` defaults `outputDir` to `../output` and must be named like its folder (`tmp`, `helpers`, `manual` reserved); every other script keeps the default `output` next to it. Helpers are plain files that Claude writes and runs; screencaster never starts them. Amends 62 (default depends on the folder), no migration of `demos/`. See ARCHITECTURE.md §16 decision 88. | `task:` key in the script; prompt writes `outputDir` each time; new default for every script; screencaster starts helpers | User choice. The folder states the task, so no second source of truth; `demos/` keeps working; the reserved names keep `tmp` (emptied at MCP start) safe. |
+| 89 | The guided flow (`create_demo`) is an interview, one question per call, then a storyboard the developer approves before the first render; the YAML is never shown for approval. Amends 42 (asked once, no approval) and BR-005 (no approval step existed). The flow lives in the embedded prompt `create_demo.md`; no server code, tool or script key changes. See ARCHITECTURE.md §16 decision 89. | One batch of questions and an immediate render; approving the YAML; a client-side skill | User choice. A render takes minutes and cannot be cancelled, so a wrong guess is costly; the developer judges what happens on screen, not selectors and step syntax. |
 
 ## 21. Open Questions
 None.
@@ -655,7 +664,7 @@ None.
 ## 22. Glossary
 | Term | Definition |
 |------|------------|
-| Script | YAML file in `demos/` describing steps and narration for one demo. Sets `languages` (default `["en"]`) and other metadata. |
+| Script | YAML file in `demos/` or `.screencaster/<name>/schema/` describing steps and narration for one demo. Sets `languages` (default `["en"]`) and other metadata. |
 | Step | One action plus optional `narration` (keyed by language code: `en`, `pl`, etc.). Narration text is required for every selected language. |
 | Job | One queued/running/completed render of a script, producing one MP4 per selected language. (Not limited to EN and PL; any language with an installed voice is rendered.) |
 | Card | The start (`intro`) or end (`outro`) picture of a video, 3 s by default: built in, or the developer's own `image`. Has no narration. |

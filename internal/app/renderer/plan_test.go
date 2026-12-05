@@ -559,3 +559,140 @@ func TestPrepare_scriptBytesNeedNoFile(t *testing.T) {
 		t.Fatalf("Prepare() error = %v, want none: the file may be gone by run time", err)
 	}
 }
+
+// taskScript is the script path of a task laid out by create_demo (decision 88).
+func taskScript(task string) string { return ".screencaster/" + task + "/schema/" + task + ".yaml" }
+
+// taskWorkDir builds a project holding content at rel.
+func taskWorkDir(rel, content string) (string, *memFS) {
+	dir, files := workDir("")
+	files.write(filepath.Join(dir, rel), content)
+	return dir, files
+}
+
+func TestPrepare_taskOutputDefaultsToSiblingOutput(t *testing.T) { // decision 88
+	tests := []struct{ name, script string }{
+		{"video", strings.Replace(enOnly, "name: demo", "name: x", 1)},
+		{"screenshots", strings.Replace(shotsScript, "name: shots", "name: x", 1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, files := taskWorkDir(taskScript("x"), tt.script)
+			plan, err := Prepare(Request{WorkDir: dir, ScriptPath: taskScript("x")}, stock, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := filepath.Join(dir, ".screencaster", "x", "output"); plan.OutputDir != want {
+				t.Errorf("OutputDir = %q, want %q", plan.OutputDir, want)
+			}
+			if want := filepath.Join(dir, ".screencaster", "x", "schema"); plan.DemoDir != want {
+				t.Errorf("DemoDir = %q, want %q", plan.DemoDir, want)
+			}
+		})
+	}
+}
+
+func TestPrepare_taskExplicitOutputDirIsHonoured(t *testing.T) { // decision 88: the default only
+	script := strings.Replace(withTarget("outputDir: videos\n"), "name: demo", "name: x", 1)
+	dir, files := taskWorkDir(taskScript("x"), script)
+	plan, err := Prepare(Request{WorkDir: dir, ScriptPath: taskScript("x")}, stock, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, ".screencaster", "x", "schema", "videos"); plan.OutputDir != want {
+		t.Errorf("OutputDir = %q, want %q", plan.OutputDir, want)
+	}
+}
+
+func TestPrepare_scriptsOutsideTheTaskLayoutKeepTheOldDefault(t *testing.T) { // decision 88
+	tests := []struct {
+		name, rel string
+	}{
+		{"deeper than schema", ".screencaster/x/schema/sub/x.yaml"},
+		{"not named schema", ".screencaster/x/scripts/x.yaml"},
+		{"one level too deep", ".screencaster/x/y/schema/x.yaml"},
+		{".screencaster below another folder", "other/.screencaster/x/schema/x.yaml"},
+		{"demos", "demos/x.yaml"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// name differs from the folder: no task check applies, so it must pass.
+			dir, files := taskWorkDir(tt.rel, enOnly)
+			plan, err := Prepare(Request{WorkDir: dir, ScriptPath: tt.rel}, stock, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := filepath.Join(dir, filepath.Dir(tt.rel), "output"); plan.OutputDir != want {
+				t.Errorf("OutputDir = %q, want %q", plan.OutputDir, want)
+			}
+		})
+	}
+}
+
+func TestPrepare_taskNameChecks(t *testing.T) { // decision 88
+	tests := []struct {
+		name, folder, script, message string
+	}{
+		{"name differs from the folder", "x", "name: other\n", "name must equal its task folder: x"},
+		{"tmp is reserved", "tmp", "name: tmp\n", "task folder name is reserved: tmp"},
+		{"helpers is reserved", "helpers", "name: helpers\n", "task folder name is reserved: helpers"},
+		{"manual is reserved", "manual", "name: manual\n", "task folder name is reserved: manual"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := strings.Replace(enOnly, "name: demo\n", tt.script, 1)
+			dir, files := taskWorkDir(taskScript(tt.folder), content)
+			_, err := Prepare(Request{WorkDir: dir, ScriptPath: taskScript(tt.folder)}, stock, files)
+			want := failure.ValidationErrors{{Pointer: "/name", Message: tt.message}}
+			var ve failure.ValidationErrors
+			if !errors.As(err, &ve) || !reflect.DeepEqual(ve, want) {
+				t.Errorf("Prepare() error = %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestPrepare_taskNameChecksApplyToScreenshotsScripts(t *testing.T) { // decision 88
+	dir, files := taskWorkDir(taskScript("x"), shotsScript) // name: shots
+	_, err := Prepare(Request{WorkDir: dir, ScriptPath: taskScript("x")}, voices.Catalog{}, files)
+	want := failure.ValidationErrors{{Pointer: "/name", Message: "name must equal its task folder: x"}}
+	var ve failure.ValidationErrors
+	if !errors.As(err, &ve) || !reflect.DeepEqual(ve, want) {
+		t.Errorf("Prepare() error = %v, want %v", err, want)
+	}
+}
+
+func TestPrepare_taskCardImagesLiveInHelpers(t *testing.T) { // decisions 62, 88
+	tests := []struct {
+		name, image, file string
+	}{
+		{"per task helpers", "../helpers/logo.png", ".screencaster/x/helpers/logo.png"},
+		{"shared helpers", "../../helpers/logo.png", ".screencaster/helpers/logo.png"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := strings.Replace(withTarget("intro:\n  image: "+tt.image+"\n"), "name: demo", "name: x", 1)
+			dir, files := taskWorkDir(taskScript("x"), script)
+			writePNG(files, dir, tt.file)
+			plan, err := Prepare(Request{WorkDir: dir, ScriptPath: taskScript("x")}, stock, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := filepath.Join(dir, tt.file); plan.Intro.Image != want {
+				t.Errorf("Intro.Image = %q, want %q", plan.Intro.Image, want)
+			}
+		})
+	}
+}
+
+func TestPrepare_taskCardImageOutsideWorkDirIsRefused(t *testing.T) { // decision 62 still holds in a task
+	// schema/ is three folders below the work dir, so four ".." leave it.
+	script := strings.Replace(withTarget("intro:\n  image: ../../../../logo.png\n"), "name: demo", "name: x", 1)
+	dir, files := taskWorkDir(taskScript("x"), script)
+	_, err := Prepare(Request{WorkDir: dir, ScriptPath: taskScript("x")}, stock, files)
+	want := failure.ValidationErrors{{Pointer: "/intro/image", Message: "intro.image must stay inside the working directory: ../../../../logo.png"}}
+	var ve failure.ValidationErrors
+	if !errors.As(err, &ve) || !reflect.DeepEqual(ve, want) {
+		t.Errorf("Prepare() error = %v, want %v", err, want)
+	}
+}

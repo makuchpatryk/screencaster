@@ -33,6 +33,7 @@ var createDemoPrompt string
 const (
 	serverName    = "screencaster"
 	demosDir      = "demos"
+	stateDir      = ".screencaster"
 	noDescription = "(none given)"
 )
 
@@ -371,10 +372,14 @@ func (h handlers) options(_ context.Context, _ *mcp.CallToolRequest, _ struct{})
 	}, nil
 }
 
-// existingDemos is the name of every valid demos/*.yaml; invalid or unreadable
+// existingDemos is the name of every valid demos/*.yaml and
+// .screencaster/<task>/schema/*.yaml (decision 88); invalid or unreadable
 // files are skipped (FR-018).
 func existingDemos(workDir string) []string {
-	paths, _ := filepath.Glob(filepath.Join(workDir, demosDir, "*.yaml")) // only fails on a bad pattern
+	// Glob only fails on a bad pattern.
+	paths, _ := filepath.Glob(filepath.Join(workDir, demosDir, "*.yaml"))
+	tasks, _ := filepath.Glob(filepath.Join(workDir, stateDir, "*", "schema", "*.yaml"))
+	paths = append(paths, tasks...)
 	names := []string{}
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
