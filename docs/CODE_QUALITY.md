@@ -63,7 +63,7 @@ Each piece of knowledge has one authoritative place. Two blocks that merely look
 | Card text and the closing line per language | `domain/card` (`HTML`, `Outro`); the intro/outro text defaults come from `renderer.Prepare`; no card unless set (`renderer.resolveCard`) |
 | Subtitle language tag (ISO 639-1 → 639-2/T) | `domain/subtitle.Lang`, over `golang.org/x/text/language` (not a second hand-written table; `adapters/tts/piper.Defaults` already derives a language from the voice name, so a second table would be a second source of the same knowledge) |
 | ASS document and style | `domain/subtitle.ASS`, used by nothing else |
-| Path base of a demo (output folder, card images) | `renderer.Prepare`: the demo's folder, then the inside-the-work-dir check |
+| Path base of a demo (output folder, card images) and the per-task layout default | `renderer.Prepare`: the demo's folder, then the inside-the-work-dir check; `renderer.taskOf` is the one place that knows `.screencaster/<task>/schema` |
 | Render log wording | `app/renderer` (`Request.Log`); callers only choose where the lines go |
 | 30 s timeout, 25 cursor steps, 60 ms/char, 1920×1080, 30 fps | named constants in the owning package |
 | Job statuses and transitions | typed constants in `app/jobs`. Nothing else compares status strings |
@@ -198,7 +198,7 @@ Everything not in this table is a review point.
 - The CI `e2e` job has no Docker layer cache: buildx's cache needs a driver that cannot see the locally built `screencaster-dev-base`. Every run builds both images. Add a registry-backed cache if the minutes hurt.
 - `synthesizeAll` has pool machinery (semaphore, lowest-failure tracking) that `ttsWorkers = 1` never uses (Decision 71). It is a KISS/YAGNI cost kept for a longer script that may show the 1.3× speedup; delete it if none does.
 - `explore_page` may overlap a render (Decision 44). If timing jitters, add one shared browser semaphore at the launch point.
-- `modernc.org/sqlite` is pinned to v1.50.0 in `go.mod`. Go moved to 1.26.10 in this work (security audit H1), so v1.60+ now builds too, but bumping it was explicitly out of this plan's scope; it remains a straightforward follow-up.
+- `modernc.org/sqlite` is pinned to v1.50.0 in `go.mod`. Go moved to 1.26.10 in this work (and to 1.26.11 for GO-2026-6859) (security audit H1), so v1.60+ now builds too, but bumping it was explicitly out of this plan's scope; it remains a straightforward follow-up.
 - The `>> nth=<i>` suffix from `explore_page` assumes the matches appear in the snapshot in DOM order. It holds for ordinary pages; a page that reorders elements visually only is not covered.
 - A screenshots run needs a TTS provider configured: `cmd/screencaster` calls `wire.TTS` when a render starts and `screencaster-mcp` at startup, though screenshots never synthesize. Both images always set one. Splitting `NewDeps` so a screenshots-only run needs none was left out as scope creep.
 - Publishing screenshots overwrites by design (decision 73), so a move that fails part-way leaves a folder with a mix of new and old shots; the error names the file that failed. Rerunning fixes it.

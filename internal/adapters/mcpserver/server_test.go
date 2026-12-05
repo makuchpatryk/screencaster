@@ -232,6 +232,28 @@ func TestRenderVideo_invalidScriptIsToolErrorAndNoRow(t *testing.T) {
 	}
 }
 
+func TestRenderVideo_taskFolderChecksAreToolErrorsAndNoRow(t *testing.T) { // decision 88
+	e := newEnv(t)
+	e.writeFile(".screencaster/other/schema/other.yaml", validScript) // name demo-one, folder other
+	e.writeFile(".screencaster/tmp/schema/tmp.yaml", strings.Replace(validScript, "demo-one", "tmp", 1))
+	e.writeFile(".screencaster/demo-one/schema/demo-one.yaml", validScript)
+
+	for _, tt := range []struct{ script, want string }{
+		{".screencaster/other/schema/other.yaml", "/name: name must equal its task folder: other"},
+		{".screencaster/tmp/schema/tmp.yaml", "/name: task folder name is reserved: tmp"},
+	} {
+		res := e.call(t, "render_video", map[string]any{"script": tt.script})
+		if !res.IsError || !strings.Contains(text(res), tt.want) {
+			t.Errorf("render_video(%s) = error %v, %q; want a tool error containing %q", tt.script, res.IsError, text(res), tt.want)
+		}
+	}
+
+	out := decode[renderOut](t, e.call(t, "render_video", map[string]any{"script": ".screencaster/demo-one/schema/demo-one.yaml"}))
+	if out.Position != 1 || out.Status != "queued" || out.JobID == "" {
+		t.Errorf("first valid job = %+v, want queued at position 1 (the refused calls left no row)", out)
+	}
+}
+
 func TestRenderVideo_missingScriptIsToolError(t *testing.T) {
 	e := newEnv(t)
 	if res := e.call(t, "render_video", map[string]any{"script": "demos/none.yaml"}); !res.IsError || !strings.Contains(text(res), "script not found") {
@@ -472,6 +494,19 @@ func TestGetOptions(t *testing.T) {
 		}
 	})
 
+	t.Run("existing demos include task scripts (decision 88)", func(t *testing.T) {
+		e := newEnv(t)
+		e.cat = catalog(stock...)
+		e.writeFile("demos/ok.yaml", validScript)
+		e.writeFile(".screencaster/tour/schema/tour.yaml", "name: tour\nsteps:\n  - goto: http://host.docker.internal:3000/\n    narration:\n      en: Hi.\n")
+		e.writeFile(".screencaster/broken/schema/broken.yaml", "name: [")
+		e.writeFile(".screencaster/tour/helpers/page.yaml", "name: not-a-task-script\nsteps:\n  - goto: http://host.docker.internal:3000/\n    narration:\n      en: Hi.\n")
+		o := decode[optionsOut](t, e.call(t, "get_options", map[string]any{}))
+		if want := []string{"demo-one", "tour"}; !slices.Equal(o.ExistingDemo, want) {
+			t.Errorf("existingDemos = %v, want %v", o.ExistingDemo, want)
+		}
+	})
+
 	t.Run("extra voices", func(t *testing.T) {
 		e := newEnv(t)
 		e.cat = catalog(append(slices.Clone(stock), "pl_PL-gosia-medium", "de_DE-thorsten-medium")...)
@@ -591,19 +626,82 @@ func TestPrompt_createDemo(t *testing.T) {
 	if !strings.Contains(got, "invite a user") {
 		t.Error("prompt lacks the description")
 	}
-	// One marker per instruction 1-7 of FR-019.
+	// One marker per instruction 1-7 of FR-019 (decision 89).
 	for i, want := range []string{
 		"1. Call `get_options`",
-		"2. Ask the developer once, in a single message",
+		"2. Interview the developer, one question per call with `AskUserQuestion`",
 		"3. Explore the running app with `explore_page`",
-		"4. Write `demos/<name>.yaml`",
-		"5. Call `render_video`",
-		"6. Do not ask the developer to approve the YAML",
-		"7. If the description above is empty",
+		"4. Write the storyboard in plain language",
+		"5. Write the demo to `.screencaster/<name>/schema/<name>.yaml`",
+		"6. Call `render_video`",
+		"7. If the developer wants screenshots",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("instruction %d missing: %q", i+1, want)
 		}
+	}
+	// The interview asks in a fixed order, one marker per question (decision 89).
+	at := -1
+	for _, want := range []string{
+		"topic and goal",
+		"audience (release-notes",
+		"length (about 150 spoken words per minute",
+		"the app's address",
+		"languages (default: English only)",
+		"audio: narration yes or no, and subtitles on or off",
+		"start and end cards",
+		"the picture, if a card uses one",
+		"what to show and what to avoid",
+	} {
+		i := strings.Index(got, want)
+		if i < 0 || i < at {
+			t.Errorf("interview question %q missing or out of order (at %d, previous at %d)", want, i, at)
+		}
+		at = i
+	}
+	// The storyboard gate, the fallback and the no-YAML-approval rule.
+	for _, want := range []string{
+		"`Approve and build` or `Change something`",
+		"Render only after approval",
+		"Never show the YAML for approval",
+		"Without `AskUserQuestion`, ask the same questions one per message",
+		"write no `narration` and no `subtitles`",
+		"helpers/image.yaml`",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	for _, old := range []string{"Ask the developer once", "in a single message"} {
+		if strings.Contains(got, old) {
+			t.Errorf("prompt still says %q (the interview asks one question per call)", old)
+		}
+	}
+	// The per-task layout and the helper rules (decision 88).
+	for _, want := range []string{
+		"`.screencaster/<name>/output/`",
+		"`.screencaster/<name>/helpers/`",
+		"`.screencaster/helpers/`",
+		"this task only (default) or shared with other demos",
+		"`../helpers/<file>`",
+		"`../../helpers/<file>`",
+		"Docker bridge address",
+		"never on all interfaces",
+		"Stop the mock, also when the job failed",
+		"is not `tmp`, `helpers` or `manual`",
+		".screencaster/<name>/output/<name>/screenshots/",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	for _, old := range []string{"demos/<name>.yaml", "demos/output", "demos/assets"} {
+		if strings.Contains(got, old) {
+			t.Errorf("prompt still names the old layout %q", old)
+		}
+	}
+	if len(createDemoPrompt) >= 7168 { // the prompt is injected into context on every use
+		t.Errorf("create_demo.md is %d bytes, want under 7168", len(createDemoPrompt))
 	}
 
 	res, err = e.cs.GetPrompt(context.Background(), &mcp.GetPromptParams{Name: "create_demo"})

@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,34 @@ import (
 // defaultOutputDir is where MP4s go, next to the demo, when the script names
 // no outputDir (decision 62).
 const defaultOutputDir = "output"
+
+// The per-task layout of a demo made by create_demo (decision 88):
+// <work>/.screencaster/<task>/{schema,output,helpers}. The script sits in
+// schema/, so its default output folder is the sibling output/.
+const (
+	stateDirName      = ".screencaster"
+	taskSchemaDir     = "schema"
+	taskDefaultOutDir = "../output"
+)
+
+// reservedTaskNames are the folders of .screencaster that are not tasks: tmp
+// holds the run dirs and is emptied at MCP start, helpers is the shared
+// helpers folder, manual is a developer scratch folder.
+var reservedTaskNames = []string{"tmp", "helpers", "manual"}
+
+// taskOf reports whether demoDir is <workDir>/.screencaster/<task>/schema and
+// names the task. The check is on path text and anchored on workDir, so a
+// .screencaster elsewhere or a deeper schema/sub folder is not a task.
+func taskOf(workDir, demoDir string) (task string, ok bool) {
+	if filepath.Base(demoDir) != taskSchemaDir {
+		return "", false
+	}
+	taskDir := filepath.Dir(demoDir)
+	if filepath.Dir(taskDir) != filepath.Join(workDir, stateDirName) {
+		return "", false
+	}
+	return filepath.Base(taskDir), true
+}
 
 // Request says what to render. ScriptPath is relative to WorkDir unless
 // absolute. A non-empty LangOverride wins over the script's languages (BR-002).
@@ -124,7 +153,17 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 	// an LLM, so every path it names must still stay inside the working
 	// directory (the mounted project).
 	demoDir := filepath.Dir(path)
-	outputDir, ok := within(files, req.WorkDir, resolve(demoDir, cmp.Or(s.OutputDir, defaultOutputDir)))
+	defaultOut := defaultOutputDir
+	if task, isTask := taskOf(req.WorkDir, demoDir); isTask {
+		defaultOut = taskDefaultOutDir
+		switch {
+		case slices.Contains(reservedTaskNames, task):
+			errs = append(errs, failure.ValidationError{Pointer: "/name", Message: "task folder name is reserved: " + task})
+		case s.Name != task:
+			errs = append(errs, failure.ValidationError{Pointer: "/name", Message: "name must equal its task folder: " + task})
+		}
+	}
+	outputDir, ok := within(files, req.WorkDir, resolve(demoDir, cmp.Or(s.OutputDir, defaultOut)))
 	if !ok {
 		// With no outputDir the folder is the default one next to the demo, so
 		// the message names it instead of an empty value.

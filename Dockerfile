@@ -79,8 +79,8 @@ RUN set -eu; \
 
 # dev-base: toolchain for `make test|vet|lint`. The source is mounted at /src, not
 # copied, so rebuilds are rare (decision 52).
-FROM golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS dev-base
-# golangci-lint stays at v2.12.0 although Go is 1.26.10; bump it together with
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS dev-base
+# golangci-lint stays at v2.12.0 although Go is 1.26.11; bump it together with
 # ci.yml (CODE_QUALITY, known debt).
 ARG GOLANGCI_LINT_VERSION=v2.12.0
 RUN go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION} \
@@ -116,7 +116,7 @@ WORKDIR /src
 
 # build: the static Go binaries. No playwright CLI: the driver and browsers come
 # from the pinned playwright stage (decision 82).
-FROM golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS build
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd cmd

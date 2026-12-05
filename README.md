@@ -50,7 +50,7 @@ More (login cookies, intro/outro cards, screenshots, voices): [docs/PRD.md](docs
 
 ## Claude Code (MCP)
 
-Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of the folder that holds `demos/`, `<uid>:<gid>` with the output of `id -u` and `id -g`, and `<screencaster>` with the absolute path of this repo, which has the seccomp profile the Chromium sandbox needs (JSON does not run the shell, so type the numbers and paths):
+Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of the project folder (the one that holds `.screencaster/` and `demos/`), `<uid>:<gid>` with the output of `id -u` and `id -g`, and `<screencaster>` with the absolute path of this repo, which has the seccomp profile the Chromium sandbox needs (JSON does not run the shell, so type the numbers and paths):
 
 ```json
 {
@@ -68,7 +68,7 @@ Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of 
 
 The `screencaster` image name comes from `make image`, or `docker tag ghcr.io/makuchpatryk/screencaster screencaster`.
 
-Prompt: `/mcp__screencaster__create_demo [description]`.
+Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render.
 
 ## Chromium sandbox
 
