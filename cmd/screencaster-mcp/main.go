@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"screencaster/internal/adapters/host"
 	"screencaster/internal/adapters/lock"
 	"screencaster/internal/adapters/mcpserver"
 	"screencaster/internal/adapters/osfs"
@@ -92,14 +93,25 @@ func run() error {
 		worker.Run(workerCtx)
 	}()
 
+	// Found once: the address does not change within an MCP session. slog goes
+	// to stderr (ARCHITECTURE §12).
+	hostAddress := host.HostAddress(ctx, host.OSEnv())
+	if hostAddress == "" {
+		slog.Warn("could not detect the host address; get_options.hostAddress is empty")
+	} else {
+		slog.Info("host address", "address", hostAddress)
+	}
+
 	srv := mcpserver.New(mcpserver.Deps{
-		WorkDir:  wd,
-		Store:    store,
-		Worker:   worker,
-		Explorer: wire.Explorer(),
-		Files:    osfs.FS{},
-		Voices:   eng.Catalog,
-		NewID:    uuid.NewString,
+		WorkDir:     wd,
+		Store:       store,
+		Worker:      worker,
+		Explorer:    wire.Explorer(),
+		Files:       osfs.FS{},
+		Voices:      eng.Catalog,
+		NewID:       uuid.NewString,
+		HostAddress: hostAddress,
+		Reach:       wire.Reach(hostAddress),
 	}, version)
 	err = srv.Run(ctx, &mcp.StdioTransport{})
 
@@ -121,7 +133,8 @@ func renderJob(wd string, eng tts.Engine) jobs.RenderFunc {
 		return renderer.Render(ctx, deps, renderer.Request{
 			WorkDir: wd, ScriptPath: job.ScriptPath, Script: job.Script, LangOverride: job.Languages,
 			// The stored resolved value becomes the override on a worker
-			// re-render, exactly as job.Languages already does (FR-021).
+			// re-render, exactly as job.Languages already does (FR-021). A
+			// screenshots job stores false, which Prepare accepts (decision 90).
 			Subtitles: &job.Subtitles,
 			// slog goes to stderr; stdout stays protocol-only (ARCHITECTURE §12).
 			Log: func(msg string) { slog.Info(msg, "job", job.ID) },

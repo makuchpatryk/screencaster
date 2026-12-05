@@ -43,7 +43,7 @@ steps:
 ```
 
 - Paths are relative to the demo file. `goto` must be an absolute URL.
-- Docker: `172.17.0.1` is the host on Linux, `host.docker.internal` on Docker Desktop. The app must listen on `0.0.0.0`.
+- Docker: `172.17.0.1` is the host on Linux, `host.docker.internal` on Docker Desktop. The app must listen on `0.0.0.0`. Through MCP, `get_options` returns the right one as `hostAddress` and `check_url` tests that the app answers there.
 - `narration` is optional per step.
 
 More (login cookies, intro/outro cards, screenshots, voices): [docs/PRD.md](docs/PRD.md).
@@ -68,7 +68,7 @@ Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of 
 
 The `screencaster` image name comes from `make image`, or `docker tag ghcr.io/makuchpatryk/screencaster screencaster`.
 
-Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render.
+Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render. `get_render_status` gives output paths relative to the project folder, so a video is at `<project>/<path>` on your machine.
 
 ## Chromium sandbox
 

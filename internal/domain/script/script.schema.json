@@ -54,7 +54,7 @@
       "$ref": "#/$defs/bookend"
     },
     "subtitles": {
-      "description": "Soft mov_text subtitle track, one cue per narrated step, timed on its narration. Omit or false for none; true or {} for the built-in style (ffmpeg's own SRT defaults); an object to set font, size, color or background. A step can hide its own cue with subtitles: false.",
+      "description": "Soft mov_text subtitle track, one cue per narrated step, timed on its narration. Omit or false for none; true or {} for the built-in style (ffmpeg's own SRT defaults); an object to set font, size, color or background. A step can hide its own cue with subtitles: false. In a screenshots script only false is allowed.",
       "$ref": "#/$defs/subtitlesOpt"
     },
     "steps": {
@@ -157,7 +157,7 @@
       "minLength": 1
     },
     "key": {
-      "description": "Playwright key name, e.g. Enter",
+      "description": "A Playwright key name (case-sensitive: Enter, Tab, Escape, ArrowDown, PageUp, Backspace, F5), a combo joined with + such as Control+a or Shift+Tab (ControlOrMeta works on any platform), or one character. Down, Esc or enter are refused: checked when the script is queued, no enum or pattern in this schema.",
       "type": "string",
       "minLength": 1
     },
@@ -251,9 +251,9 @@
           }
         },
         "wait": {
-          "description": "Milliseconds to sleep (an integer), or a selector to wait for until visible",
+          "description": "Milliseconds to sleep (an integer, 1 to 300000; all the ms waits of one script add up to at most 900000, 15 minutes), or a selector to wait for until visible (30 s limit)",
           "if": { "type": "integer" },
-          "then": { "minimum": 1, "maximum": 30000 },
+          "then": { "minimum": 1, "maximum": 300000 },
           "else": { "$ref": "#/$defs/selector" }
         },
         "screenshot": {

@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -72,6 +73,48 @@ func TestTakeScreenshots_jobStoresNoLanguages(t *testing.T) {
 	}
 	if j.DemoName != "shots-one" || j.ScriptPath != "demos/shots.yaml" || string(j.Script) != shotsScript {
 		t.Errorf("job = %+v, want the submitted script", j)
+	}
+}
+
+// The worker replays the stored subtitles flag as the render override, and a
+// screenshots render accepts only `false` (decision 90), so the job must store
+// false with or without the key.
+func TestTakeScreenshots_jobStoresSubtitlesOff(t *testing.T) {
+	tests := []struct {
+		name, script string
+	}{
+		{"no key", shotsScript},
+		{"subtitles false", strings.Replace(shotsScript, "type: screenshots\n", "type: screenshots\nsubtitles: false\n", 1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.writeFile("demos/shots.yaml", tt.script)
+
+			out := decode[renderOut](t, e.call(t, "take_screenshots", map[string]any{"script": "demos/shots.yaml"}))
+			j, err := e.store.Get(context.Background(), out.JobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if j.Subtitles {
+				t.Error("job stored Subtitles = true, want false")
+			}
+		})
+	}
+}
+
+func TestTakeScreenshots_subtitlesTrueIsRefusedWithNoRow(t *testing.T) { // FR-020
+	e := newEnv(t)
+	e.writeFile("demos/on.yaml", strings.Replace(shotsScript, "type: screenshots\n", "type: screenshots\nsubtitles: true\n", 1))
+	e.writeFile("demos/shots.yaml", shotsScript)
+
+	res := e.call(t, "take_screenshots", map[string]any{"script": "demos/on.yaml"})
+	if !res.IsError || !strings.Contains(text(res), "/subtitles") {
+		t.Errorf("subtitles true: %v %q, want a tool error naming /subtitles", res.IsError, text(res))
+	}
+	out := decode[renderOut](t, e.call(t, "take_screenshots", map[string]any{"script": "demos/shots.yaml"}))
+	if out.Position != 1 {
+		t.Errorf("next job = %+v, want position 1 (the refused call left no row)", out)
 	}
 }
 
@@ -181,9 +224,12 @@ func TestTakeScreenshots_scriptOutsideWorkDirIsRefused(t *testing.T) { // decisi
 func TestGetRenderStatus_screenshotOutputsListPathsOnly(t *testing.T) {
 	e := newEnv(t)
 	e.writeFile("demos/shots.yaml", shotsScript)
-	paths := []string{"/work/demos/output/shots-one/screenshots/01.png", "/work/demos/output/shots-one/screenshots/02.png"}
+	// The store holds absolute paths; the status shows them relative to the
+	// project directory (decision 93).
+	rel := []string{"demos/output/shots-one/screenshots/01.png", "demos/output/shots-one/screenshots/02.png"}
+	abs := []string{filepath.Join(e.work, rel[0]), filepath.Join(e.work, rel[1])}
 	e.render = func(context.Context, jobs.Job) ([]renderer.Output, error) {
-		return []renderer.Output{{Path: paths[0]}, {Path: paths[1]}}, nil
+		return []renderer.Output{{Path: abs[0]}, {Path: abs[1]}}, nil
 	}
 	out := decode[renderOut](t, e.call(t, "take_screenshots", map[string]any{"script": "demos/shots.yaml"}))
 
@@ -201,8 +247,8 @@ func TestGetRenderStatus_screenshotOutputsListPathsOnly(t *testing.T) {
 			for _, o := range st.Outputs {
 				got = append(got, o.Path)
 			}
-			if !slices.Equal(got, paths) {
-				t.Errorf("output paths = %v, want %v", got, paths)
+			if !slices.Equal(got, rel) {
+				t.Errorf("output paths = %v, want %v", got, rel)
 			}
 			if raw := text(res); strings.Contains(raw, `"lang"`) || strings.Contains(raw, "durationMs") {
 				t.Errorf("status JSON = %s, want no lang or durationMs on a screenshot", raw)

@@ -1,6 +1,6 @@
 # screencaster — PRD
 
-**Version:** 1.3 | **Date:** 2026-10-02 | **Status:** Ready for implementation
+**Version:** 1.6 | **Date:** 2026-12-05 | **Status:** Ready for implementation
 
 **Related docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [CODE_QUALITY.md](CODE_QUALITY.md)
 
@@ -48,9 +48,9 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 - **Exceptions:** None.
 
 ### BR-004: Abort on step failure
-- **Rule:** If any step's action does not complete within 30 seconds (e.g. selector not found), the whole job must abort immediately. No MP4 may be written for any language, and the failure must report the step index (1-based), the action, the selector/URL and the underlying error message.
+- **Rule:** If any step's page action, or a `wait: <selector>`, does not complete within 30 seconds (e.g. selector not found), the whole job must abort immediately. No MP4 may be written for any language, and the failure must report the step index (1-based), the action, the selector/URL and the underlying error message.
 - **Applies to:** Every render.
-- **Exceptions:** None.
+- **Exceptions:** A declared sleep, `wait: <ms>`, is not a page action: its own value (1–300000 ms) and the per-script cap on explicit waits (900000 ms, FR-002, decision 92) bound it, not the 30 s timeout.
 
 ### BR-005: No review gate on the output
 - **Rule:** A successfully rendered MP4 is final. The only approval is the storyboard of a guided creation (BP-004), given before the first render; the script (YAML) is never submitted for approval. The developer reviews by watching the video and requests changes via chat.
@@ -91,7 +91,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 
 ### BP-001: Create a demo via chat
 1. Developer writes a natural-language description in Claude Code (e.g. "show how to create a project and invite a user").
-2. Claude Code explores the running app with the `explore_page` tool (UF-003) to find real selectors.
+2. Claude Code reads the app's address from `get_options.hostAddress`, confirms it answers with `check_url` (FR-022), then explores the running app with the `explore_page` tool (UF-003) to find real selectors.
 3. Claude Code writes `.screencaster/<demo>/schema/<demo>.yaml` following the schema embedded in the `render_video` tool description (decision 88). If the developer asked for Polish, it sets `languages: [en, pl]`.
 4. Claude Code calls `render_video` with the script path (optionally `languages`) and receives a job ID, or a validation error to fix and retry.
 5. Claude Code polls `get_render_status` until the status is `succeeded` or `failed`.
@@ -247,9 +247,9 @@ None identified by user.
     - `goto: <url>` (string)
     - `click: <selector>`, `hover: <selector>`
     - `fill: { selector, value }`, `select: { selector, value }` (an empty `value` clears a field)
-    - `press: <key>`, or `press: { key, selector }` to press on an element
+    - `press: <key>`, or `press: { key, selector }` to press on an element. `key` is a Playwright key name, case-sensitive (`Enter`, `Tab`, `Escape`, `ArrowDown`, `PageUp`, `F5`, …), a combo joined with `+` (`Control+a`, `Shift+Tab`, `ControlOrMeta+a`), or one character. It is checked against a static list when the script is queued; an unknown name is an error at `/steps/<i>/press` with a hint when a near miss is known (`Down` → `ArrowDown`, `enter` → `Enter`) and is never auto-corrected (decision 91)
     - `scroll: <selector>` (into view), or `scroll: { y }` (window to `y` px, integer)
-    - `wait: <ms>` (integer 1–30000), or `wait: <selector>` (until visible)
+    - `wait: <ms>` (integer 1–300000), or `wait: <selector>` (until visible, 30 s limit). The `<ms>` waits of one script add up to at most 900000 ms (15 min), the explicit-wait cap; the error names the step where the running sum first crosses it (`/steps/<i>/wait`, decision 92). Selector waits and page actions do not count toward it; total render time is the explicit waits plus page actions (up to 30 s each) plus TTS and assembly
     - `screenshot: true`, or `screenshot: { selector | fullPage | clip, annotate }` (screenshots scripts only, FR-020)
     - `narration` (optional object keyed by language code (`en`, `pl`, `de`, …), each a string ≤ 1000 chars, where an empty string keeps the step silent in that language; must contain an entry for every selected language; text for unselected languages is allowed and ignored; this cross-field rule is checked in code after schema validation)
     - `subtitles: false` (optional; hides this step's subtitle cue only, narration is still spoken, FR-021)
@@ -291,7 +291,7 @@ None identified by user.
   - `press: <key>` or `press: { key, selector }`: press the key, focused on `selector` if given.
   - `hover: <selector>`: hover the element.
   - `scroll: <selector>` or `scroll: { y }`: scroll the element into view, or scroll the window to `y`.
-  - `wait: <ms>` or `wait: <selector>`: sleep `ms`, or wait until the selector is visible.
+  - `wait: <ms>` or `wait: <selector>`: sleep `ms` (bounded by its own value, not by FR-008's 30 s), or wait until the selector is visible (30 s, FR-008).
 - **Acceptance criteria:**
   - Given `goto: /projects` and baseUrl `http://host.docker.internal:3000`, when executed, then the page URL is `http://host.docker.internal:3000/projects`.
 
@@ -310,7 +310,7 @@ None identified by user.
 
 ### FR-008: Step timeout & abort
 - **Implements:** BR-004
-- **Description:** Every action must use a 30 000 ms timeout. On timeout or error, the system must:
+- **Description:** Every page action and every `wait: <selector>` must use a 30 000 ms timeout; a declared `wait: <ms>` sleep is not a page action and is bounded by FR-002's limits instead (decision 92). On timeout or error, the system must:
   - stop the job,
   - close the browser,
   - delete the job's temp files,
@@ -363,7 +363,7 @@ None identified by user.
 ### FR-013: MCP tool `get_render_status`
 - **Implements:** BP-001
 - **Description:** Input `{ "jobId": string }`. The tool must return `{ jobId, status, script, position?, outputs?, error?, createdAt, startedAt?, finishedAt? }`:
-  - `outputs` is `[{ lang, path, durationMs }]` when `succeeded`; for a screenshots job (FR-020) it is `[{ path }]`, with no `lang` or `durationMs`.
+  - `outputs` is `[{ lang, path, durationMs }]` when `succeeded`; for a screenshots job (FR-020) it is `[{ path }]`, with no `lang` or `durationMs`. `path` is relative to the project (working) directory, `/`-separated, in every layout (`.screencaster/<name>/output/<name>.en.<ts>.mp4`, `demos/output/...`, `demos/output/<name>/screenshots/01.png`), so the developer opens `<project>/<path>` on the host (decision 93). The store keeps absolute paths; a stored path outside the project is returned as stored. The CLI still prints absolute paths (FR-011).
   - `error` follows FR-008 when `failed`.
   - `position` is present when `queued`.
 - **Acceptance criteria:**
@@ -416,10 +416,11 @@ None identified by user.
 ### FR-018: MCP tool `get_options`
 - **Implements:** BP-004, BR-011
 - **Description:** The `screencaster-mcp` server must expose `get_options` (no input) so Claude Code can offer real choices.
-  - **Output:** `{ languages, audiences, existingDemos }`:
+  - **Output:** `{ languages, audiences, existingDemos, hostAddress }`:
     - `languages` is `[{ code, selectedByDefault, defaultVoice, voices }]` for `en`, `pl` and every other language that has at least one installed voice. A voice's language code is the part of its name before the first `_` (`pl_PL-darkman-medium` → `pl`). `voices` lists the Piper voices for that language found in the image and in `/work/voices`. `defaultVoice` is resolved per BR-011 (built-in only), or `null` if none.
     - `audiences` is `["release-notes", "sales", "marketing"]`.
     - `existingDemos` is the `name` of every valid `demos/*.yaml` and `.screencaster/*/schema/*.yaml` (invalid files are skipped).
+    - `hostAddress` is the address the app's browser reaches the developer's machine by, found once at startup (decision 94): `localhost` outside a container (no `/.dockerenv`, no `/run/.containerenv`); inside one, `host.docker.internal` when that name resolves within 1 s (Docker Desktop), else the default gateway from `/proc/net/route` (a Linux bridge, e.g. `172.17.0.1`); `""` when nothing is found, with a warning on stderr. Claude Code uses it in every `goto` and `explore_page` url.
 - **Edge cases:** `en` and `pl` always appear; one with no installed voice has `voices: []`.
 - **Acceptance criteria:**
   - Given the stock image, when called, then `en` lists `en_US-ryan-high` as `defaultVoice`, `pl` lists `pl_PL-darkman-medium`, and only `en` has `selectedByDefault: true`.
@@ -429,9 +430,9 @@ None identified by user.
 ### FR-019: MCP prompt `create_demo`
 - **Implements:** BP-004
 - **Description:** The `screencaster-mcp` server must expose an MCP prompt named `create_demo` (shown in Claude Code as `/mcp__screencaster__create_demo`) with one optional string argument `description`. The prompt text must instruct Claude Code to:
-  1. call `get_options`;
+  1. call `get_options` (its `hostAddress` is the host the app's URL is built on);
   2. interview the developer, one question per call (`AskUserQuestion`, 2-4 options, recommended first), skipping anything the description already answers and never guessing, in this order: topic and goal (first when there is no description), audience, length, the app's address and login, languages (default EN) and a voice for each (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audio (narration yes or no) and subtitles, start and end cards, the card picture (the developer's file or a generated one), what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared. Replying "defaults" accepts the recommended answer for the remaining questions; a client without `AskUserQuestion` gets the same questions one per message;
-  3. explore the app with `explore_page`;
+  3. confirm the app answers with `check_url`, then explore it with `explore_page`;
   4. write the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds) and ask `Approve and build` or `Change something` before the first render; on a change, update it and ask again; render only after approval;
   5. write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, choosing a `name` not in `existingDemos` and not `tmp`, `helpers` or `manual`; put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
   6. call `render_video`, poll `get_render_status`, and report the output paths;
@@ -446,7 +447,7 @@ None identified by user.
 - **Description:** A script with `type: screenshots` (FR-002) must write PNG screenshots of the app instead of a narrated video. It runs the same steps through the same executor (FR-005) in a fresh, unrecorded browser (1920×1080, no cursor overlay), and each `screenshot` step captures a PNG. No TTS, recording or ffmpeg is involved. `screencaster render` runs it (FR-011); the MCP tool `take_screenshots` queues it on the same queue, worker and render lock as videos (FR-014) and `get_render_status` reports it (FR-013).
   - **Step:** `screenshot: true` captures the viewport, or `screenshot: { selector | fullPage: true | clip: { x, y, width, height }, annotate }` captures one element, the full page or a clip (integers in px from the viewport's top-left corner). At most one of `selector`, `fullPage` and `clip`.
   - **Annotate:** `annotate: { selector, box?, arrow?, label?, dim? }` draws markers around one element before the capture, in a DOM overlay in document coordinates that is removed again afterwards (decision 74): `box` (an outline), `arrow` (pointing at the element's top-left corner), `label` (a text pill, 1–120 chars) and `dim` (darkens everything but the element). At least one marker; one annotation per shot. Markers outside the element can be cropped out of a `selector` shot.
-  - **Rules** (checked before any browser starts): a `screenshot` step needs `type: screenshots`; a screenshots script needs at least one `screenshot` step and has no `narration`, `intro`, `outro`, `languages` or `voices`; `--lang` is refused; `explore_page` actions cannot contain `screenshot`. Each error carries a JSON pointer.
+  - **Rules** (checked before any browser starts): a `screenshot` step needs `type: screenshots`; a screenshots script needs at least one `screenshot` step and has no `narration`, `intro`, `outro`, `languages` or `voices`, and refuses `subtitles` that turn the track on (`subtitles: false` is accepted and does nothing, decision 90); `--lang` is refused; `explore_page` actions cannot contain `screenshot`. Each error carries a JSON pointer.
   - **Output:** `<outputDir>/<name>/screenshots/NN.png`, numbered in step order from `01.png` (three digits when there are more than 99 shots). Animations are stopped and the caret hidden at capture, so a static page gives the same pixels on every run (BR-001). A rerun overwrites the same names and removes the numbered shots it no longer produces; any other file in the folder is left alone (BR-006 exception, decision 73). PNGs are written to the temp dir and published only after every step succeeded (BR-004).
   - **`take_screenshots`:** input `{ "script": string }`, output `{ jobId, status, position }` like `render_video`. A video script is a tool error `script type is video; use render_video`, and `render_video` answers a screenshots script with `script type is screenshots; use take_screenshots`.
 - **Acceptance criteria:**
@@ -458,14 +459,27 @@ None identified by user.
 ### FR-021: Subtitles
 - **Implements:** BR-002, BR-004, BR-006, BR-010
 - **Description:** A video script must be able to add one soft `mov_text` subtitle track per MP4, one cue per narrated step, timed on the step's own narration offset so it can never drift from the audio or the start card (BR-003's offsets are the only timing source). The script's `subtitles` field (FR-001, FR-002) is off unless set, mirroring `intro`/`outro` (decision 81's pattern): omitted or `false` means no track; `true` or `{}` means the built-in style (ffmpeg's own SRT→`mov_text` defaults: a plain `font`/`size`/`color`/`background` field left unset keeps that default); an object sets one or more of `font`, `size`, `color`, `background`. A step's own `subtitles: false` hides only that step's cue; its narration is still spoken. The render-time override — CLI `--subtitles`/`--subtitles=false`, MCP `render_video`'s `subtitles?: boolean` — wins over the script's `subtitles`, the same BR-002 precedence `--lang`/`languages` uses over the script's `languages`. The resolved boolean (on or off) is what a queued job stores, so a server-restart re-render replays the same decision, not a raw override.
-- **Edge cases:** A `type: screenshots` script refuses `subtitles` in every form it could appear — the script key, a step's `subtitles: false`, the CLI flag, the MCP param — with a validation error at a JSON pointer, the same shape as its `--lang`/`languages` refusal. A language that ends up with zero cues (every narrated step hidden, un-narrated, or silent in that language) gets no subtitle stream and no error, only a render-log note; the render still succeeds. Only four style fields are exposed: `mov_text`'s `tx3g` sample description cannot carry cue position, outline or alignment, so those are not settable (not silently ignored: the schema has no such field).
+- **Edge cases:** A `type: screenshots` script refuses `subtitles` that turn the track on — `subtitles: true`, `{}` or an object as the script key, a bare CLI `--subtitles`, MCP `subtitles: true` — with a validation error at a JSON pointer, the same shape as its `--lang`/`languages` refusal. `false` in every form (script key, a step's `subtitles: false`, `--subtitles=false`, MCP `subtitles: false`, and the stored `false` a worker replays for a queued screenshots job) is accepted and does nothing (decision 90). A language that ends up with zero cues (every narrated step hidden, un-narrated, or silent in that language) gets no subtitle stream and no error, only a render-log note; the render still succeeds. Only four style fields are exposed: `mov_text`'s `tx3g` sample description cannot carry cue position, outline or alignment, so those are not settable (not silently ignored: the schema has no such field).
 - **Acceptance criteria:**
   - Given a script without `subtitles`, when rendered, then the ffmpeg argv and output bytes are unchanged from before this feature (backward compatibility).
   - Given `subtitles: true` (or `{}`), when rendered, then each language's MP4 has one `mov_text` stream whose `tag:language` is that language's ISO 639-2/T code and whose `disposition:default` is `1`.
   - Given a styled object (`font`, `size`, `color`, `background`), when rendered, then the `tx3g` sample description carries those values.
   - Given a step with `subtitles: false`, when rendered, then that step has no cue and its narration audio is unaffected.
   - Given `--subtitles=false` on a script whose own `subtitles` is `true`, when rendered, then no track is written; given `--subtitles` (bare) on a script with no `subtitles` key, then the built-in style is written.
-  - Given `subtitles` (script, step, `--subtitles` or MCP `subtitles`) on a `type: screenshots` script, when validating, then validation fails with a JSON pointer and no browser starts.
+  - Given `subtitles` that turns the track on (script `true`, `{}` or object, `--subtitles`, MCP `subtitles: true`) on a `type: screenshots` script, when validating, then validation fails with a JSON pointer and no browser starts; given `subtitles: false` in any form, then validation passes, the PNGs are written and nothing else changes.
+
+### FR-022: MCP tool `check_url`
+- **Implements:** BP-001, BP-004, NFR-003
+- **Description:** The `screencaster-mcp` server must expose `check_url` so Claude Code can confirm the app answers at the address it is about to write into a script, before `explore_page` or a render fails on it.
+  - **Input:** `{ "url": string }`.
+  - **Behavior:** One `GET` from the server's side (the network the browser uses), with a 5 s timeout, no proxy, no cookies, at most 3 redirects, and the body unread. The URL is checked before any request and again for every redirect hop and every address a name resolves to: the scheme is `http` or `https`; the host is an IP literal in 127.0.0.0/8, `::1`, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or fc00::/7, or exactly the `hostAddress` of FR-018, `localhost` or `host.docker.internal`. Any other name is refused without a DNS lookup. Public, link-local (169.254.0.0/16, fe80::/10), CGNAT, multicast, broadcast and `0.0.0.0` addresses are refused. A name is resolved once, every address must pass, and only those addresses are dialled (no second lookup, so no DNS rebinding).
+  - **Output:** `{ url, finalUrl, status, statusText, redirects }`. `finalUrl` has no query or fragment. A 4xx or 5xx status is a result, not an error: the app is up.
+- **Edge cases:** A relative URL or a scheme other than http(s) → tool error `url must be an absolute http or https URL: <url>`. A URL or redirect the policy refuses → tool error `cannot check <url>: refused by policy: <reason>`, with no request. A connection failure → tool error `cannot reach <url>: <cause> (the app must listen on 0.0.0.0)`, where the cause is `connection refused`, `timed out after 5s`, `DNS lookup failed for <name>` or `TLS handshake failed: <detail>`.
+- **Acceptance criteria:**
+  - Given a host app listening on `0.0.0.0:3000`, when `check_url` is called with `http://<hostAddress>:3000/`, then `status` is 200.
+  - Given an app bound to `127.0.0.1` only, when called with the same URL, then the tool error says `connection refused` and names `0.0.0.0`.
+  - Given `http://169.254.169.254/`, `http://8.8.8.8/` or `http://evil.example/`, when called, then a tool error is returned and no connection is made.
+  - Given a URL that redirects to `http://169.254.169.254/`, when called, then a tool error is returned and no connection is made to it.
 
 # Part III — Technical
 
@@ -522,7 +536,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 
 ### NFR-003: Offline TTS
 - **Requirement:** Rendering must make no network requests other than to the target app.
-- **Verification:** Code review; no HTTP clients besides Chromium, except `adapters/download`, which only `screencaster setup` (the explicit install command) reaches. `setup` fetches the Playwright driver, Chromium, its headless shell and Playwright's ffmpeg itself, from pins checked against sha256 (security audit H2); it no longer calls `playwright.Install`, so a render never triggers a Playwright-managed download either.
+- **Verification:** Code review; no HTTP clients besides Chromium, except `adapters/download`, which only `screencaster setup` (the explicit install command) reaches, and `adapters/reach`, the one guarded GET of `check_url` (FR-022, decision 94), which is a tool call outside any render and reaches only the host, loopback and private addresses; `depguard` allows `net/http` in those two packages only. `setup` fetches the Playwright driver, Chromium, its headless shell and Playwright's ffmpeg itself, from pins checked against sha256 (security audit H2); it no longer calls `playwright.Install`, so a render never triggers a Playwright-managed download either.
 
 ### NFR-004: Compliance / availability
 - N/A — confirmed by user.
@@ -573,7 +587,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 - **Definition of done:** The CLI e2e test passes inside the image, and a host app is reachable via host.docker.internal.
 
 ### M5: MCP server & queue
-- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / `.mcp.json`), FR-017, FR-018, FR-019.
+- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / `.mcp.json`), FR-017, FR-018, FR-019, FR-022.
 - **Depends on:** M4
 - **Definition of done:** From Claude Code, a natural-language request produces an EN MP4, and asking for Polish adds a PL MP4. `explore_page` returns usable selectors, `/mcp__screencaster__create_demo` asks for languages and voices before rendering, three queued jobs run sequentially, and restart recovery is verified.
 
@@ -657,6 +671,11 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 | 87 | Subtitles ship as one soft `mov_text` track per MP4, built from an ASS file (so ffmpeg's own SRT→mov_text converter carries the Default style's font, size, colour and background), not burned in; off unless the script sets `subtitles`, like `intro`/`outro` (decision 81) | Burn-in (`drawtext`/`subtitles` ffmpeg filters, needs libass or a bundled font); a sidecar `.srt`/`.ass` file; plain SRT with no style | Plays in any player that reads embedded tracks, with no new native or image dependency; matches issue #5's "ship as a soft track" option; a sidecar needs a second BR-006 naming concern and a player that reads it. |
 | 88 | A demo made by `create_demo` lives in `.screencaster/<name>/{schema,output,helpers}`: the script in `schema/`, videos in `output/`, mock environments and card pictures in `helpers/` (shared helpers in `.screencaster/helpers/`). A script in `.screencaster/<task>/schema/` defaults `outputDir` to `../output` and must be named like its folder (`tmp`, `helpers`, `manual` reserved); every other script keeps the default `output` next to it. Helpers are plain files that Claude writes and runs; screencaster never starts them. Amends 62 (default depends on the folder), no migration of `demos/`. See ARCHITECTURE.md §16 decision 88. | `task:` key in the script; prompt writes `outputDir` each time; new default for every script; screencaster starts helpers | User choice. The folder states the task, so no second source of truth; `demos/` keeps working; the reserved names keep `tmp` (emptied at MCP start) safe. |
 | 89 | The guided flow (`create_demo`) is an interview, one question per call, then a storyboard the developer approves before the first render; the YAML is never shown for approval. Amends 42 (asked once, no approval) and BR-005 (no approval step existed). The flow lives in the embedded prompt `create_demo.md`; no server code, tool or script key changes. See ARCHITECTURE.md §16 decision 89. | One batch of questions and an immediate render; approving the YAML; a client-side skill | User choice. A render takes minutes and cannot be cancelled, so a wrong guess is costly; the developer judges what happens on screen, not selectors and step syntax. |
+| 90 | A screenshots script refuses only `subtitles` that turn the track on; `false` (script key, step, `--subtitles=false`, MCP override, the stored flag a worker replays) is a no-op. Fixes `take_screenshots` jobs failing at render time: the worker always replays the stored resolved flag (`false`) as the override, which `Prepare` used to refuse. Amends FR-020/FR-021. See ARCHITECTURE.md §16 decision 90. | Make the worker kind-aware (needs a job column or a re-parse, and is wrong for video where a stored `false` must override a script `true`); a tri-state `jobs.subtitles` with a migration; keep refusing `false` | User choice. Smallest change: two predicates; the worker and the stored column stay as they are. |
+| 91 | `press` keys are validated when the script is parsed, against a static list of the pinned Playwright's key names: one character, or `+`-joined names (case-sensitive). An unknown key is an error at `/steps/<i>/press` with a hint (alias table, then a case-insensitive match); nothing is auto-corrected. The CLI, `render_video`, `take_screenshots` and `explore_page` all get it through `script.Parse`. See ARCHITECTURE.md §16 decision 91. | Schema `enum` (no hint, bloats the tool description); a Playwright dry run at queue time (needs a browser); auto-correcting aliases; validating only in `enqueue` (CLI and `explore_page` would still fail mid-run) | User choice. A script says what it means, and a typo costs seconds at queue time instead of a failed render. |
+| 92 | One `wait: <ms>` may sleep up to 300000 ms (was 30000), and the explicit `wait: <ms>` of a script add up to at most 900000 ms (15 min), checked in `script.Parse` with the schema `maximum` held equal to the constant by a test. A declared sleep is exempt from BR-004's 30 s bound. Amends BR-004 and FR-008. See ARCHITECTURE.md §16 decision 92. | Raise the single limit only (many long waits make an unbounded job for the FIFO queue); count selector waits or measured time (not known at queue time); a hard runtime job timeout (larger change) | User choice. 300000 and a sum cap; 900000 proposed and accepted as the default. A long wait holds the FIFO queue (BR-008) for as long as it runs. |
+| 93 | `get_render_status` returns `outputs[].path` relative to the project (working) directory in every layout; `jobs.db` keeps the absolute path the worker produced (conversion at the MCP presentation edge). A stored path outside the working directory is returned unchanged; the CLI output stays absolute (FR-011). Amends FR-013. See ARCHITECTURE.md §16 decision 93. | Store relative paths (a migration, and the worker, logs and CLI need absolute ones); a second `hostPath` field via a wrapper env | User choice. The developer opens `<project>/<path>` whatever the container mount; no schema change. |
+| 94 | `get_options.hostAddress` is detected in Go at startup (`adapters/host`): `localhost` outside a container, else `host.docker.internal` if it resolves, else the default gateway from `/proc/net/route`, else `""`. New tool `check_url` (FR-022) makes one guarded GET with a Go HTTP client, restricted to the host, loopback and private addresses by a pure policy (`domain/netpolicy`), and is a named exception to NFR-003 beside `adapters/download`. Amends 79: the wrapper still sets no `--add-host`, but the server now reads the gateway for `hostAddress`. See ARCHITECTURE.md §16 decision 94. | The wrapper sets `SCREENCASTER_HOST_ADDRESS` (users without the wrapper get nothing); `check_url` through Chromium (slower, weaker redirect and IP control); allow any name that resolves to a private address (DNS for LLM-chosen names); no `check_url` | User choice. One answer for every client, and a check that fails with a cause instead of a render failing at step 1. |
 
 ## 21. Open Questions
 None.

@@ -69,7 +69,8 @@ type Request struct {
 	LangOverride []string
 	// Subtitles, when set, overrides the script's subtitles on/off, the same
 	// nil-means-nothing-to-override shape as LangOverride (BR-002 pattern,
-	// FR-021).
+	// FR-021). A screenshots script accepts `false` (a no-op: the MCP worker
+	// replays the stored flag) and refuses `true` (decision 90).
 	Subtitles *bool
 	Progress  Progress
 	Log       func(msg string)
@@ -137,7 +138,7 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 		if len(req.LangOverride) > 0 {
 			errs = append(errs, failure.ValidationError{Pointer: "/languages", Message: "languages are not used by a screenshots script"})
 		}
-		if req.Subtitles != nil {
+		if req.Subtitles != nil && *req.Subtitles {
 			errs = append(errs, failure.ValidationError{Pointer: "/subtitles", Message: "subtitles are not used by a screenshots script"})
 		}
 	} else {

@@ -34,6 +34,7 @@ Build for the PRD, not for what might come.
 - No second TTS engine (the `tts.Engine` seam is ready for one), browser, storage backend or output format. Only languages are open-ended (BR-002).
 - `Recorder`, `Shooter`, `Synthesizer`, `Assembler`, `Cards` and `Files` (in `app/renderer`), `Store` (in `app/jobs`) and `Page`/`Session` (in `domain/executor`/`domain/recorder`/`domain/shooter`) exist as test seams, not for swapping Chromium, ffmpeg, SQLite or the disk. No interface without a test seam. **Deviation:** `tts.Engine` is also a deliberate swap seam for the TTS engine (Decision 65, user choice); it is two methods, with a static switch to pick the adapter.
 - `setup` supports linux amd64 only and edits no shell profile or config file; no arm64 Piper, macOS, Windows or package-manager packaging (decision 77).
+- `check_url` is one guarded GET: no rate limiter, no retries, no cache, no allow-list config (one developer, decision 94).
 - No retries, backoff or configurable timeouts. BR-004: one 30 s timeout, then abort. (`setup` has one fixed download timeout and no retry either: a failed piece is fixed by rerunning.)
 - No scale design. One worker, one SQLite file, one render at a time (BR-008).
 
@@ -66,6 +67,10 @@ Each piece of knowledge has one authoritative place. Two blocks that merely look
 | Path base of a demo (output folder, card images) and the per-task layout default | `renderer.Prepare`: the demo's folder, then the inside-the-work-dir check; `renderer.taskOf` is the one place that knows `.screencaster/<task>/schema` |
 | Render log wording | `app/renderer` (`Request.Log`); callers only choose where the lines go |
 | 30 s timeout, 25 cursor steps, 60 ms/char, 1920×1080, 30 fps | named constants in the owning package |
+| Host address seen by the browser (`get_options.hostAddress`) | `adapters/host.HostAddress`, found once in `cmd/screencaster-mcp` and passed down; no other code names `172.17.0.1` or `host.docker.internal` as the host (the prompt and docs give one example) |
+| Addresses a check may reach | `domain/netpolicy` (`AllowAddr`, `AllowURL`); the dialer and every redirect hop in `adapters/reach` call it, nothing re-lists ranges |
+| Valid `press` key names and the hint aliases | `domain/script/keys.go` (`playwrightKeys`, `keyAliases`); the schema describes them but cannot check them |
+| Explicit-wait limits (one wait, per-script total) | `script.MaxWaitMs`, `script.MaxTotalWaitMs`; the schema `maximum` is held equal to `MaxWaitMs` by a test |
 | Job statuses and transitions | typed constants in `app/jobs`. Nothing else compares status strings |
 | Audience values | `script.Audiences`; a test keeps it equal to the schema enum |
 | How the real tools are wired (ffmpeg, recorder, cards, file system) | `wire.NewDeps`, called by both mains |
@@ -90,13 +95,16 @@ Layout: ARCHITECTURE §3.
 | `domain/shooter` | run a screenshots script's steps, name the PNGs, capture at `screenshot` steps | publish files or launch a browser itself |
 | `app/renderer` | orchestrate the pipeline (video and screenshots), publish outputs | contain tool flags or SQL, or import a tool package |
 | `app/explorer` | explore one page | enqueue, record video or take the render lock |
+| `app/reach` | `check_url`: refuse by policy, then ask the `Prober` | open a socket or import `net/http` |
+| `domain/netpolicy` | which addresses and URLs a check may reach | resolve a name or open a socket |
+| `adapters/reach` | the one guarded GET (no proxy, dial-time and redirect checks) | decide what is allowed (that is `netpolicy`) |
 | `app/jobs` | job shape, statuses, the single worker | open SQLite or import MCP SDK types |
 | `app/setup` | check and install the native tools through ports; the pins | import a tool package, or be called by `render` |
 | `app/wire` | composition root: pick the TTS provider, map ports onto adapters | contain rules or render logic |
 | `adapters/tts/piper`, `adapters/assembler`, `adapters/browser` | wrap one external tool each (`adapters/tts/wav` reads a clip's length) | know about jobs, language policy or the queue |
 | `adapters/sqlite` | the jobs table and its stored JSON | import MCP SDK types or decide job transitions |
 | `adapters/mcpserver` | MCP tools and prompt, map errors to tool errors | contain render logic or SQL |
-| `adapters/download`, `adapters/apt`, `adapters/host` | sha256-checked HTTP fetch and tar.gz/zip extract; `apt-get install ffmpeg`; root, architecture and PATH lookups | know the pins, the install layout or what `setup` is for |
+| `adapters/download`, `adapters/apt`, `adapters/host` | sha256-checked HTTP fetch and tar.gz/zip extract; `apt-get install ffmpeg`; root, architecture and PATH lookups, and the host address (`HostAddress`) | know the pins, the install layout or what `setup` is for |
 | `adapters/apparmor` | write and load the Chromium userns AppArmor profile (setup only) | know the pins, the install layout or what `setup` is for |
 | `adapters/lock`, `adapters/osfs` | flock wrapper; the real file system | know why they are used |
 | `cmd/screencaster` | parse args, print progress, map result to exit code | contain render logic or wire tools |
@@ -104,7 +112,7 @@ Layout: ARCHITECTURE §3.
 
 Hard rules (ARCHITECTURE §3, enforced by depguard):
 - `domain` imports nothing from `app`, `adapters` or `cmd`; `app` (except `app/wire`) imports no adapter.
-- Only `adapters/tts/piper`, `adapters/assembler`, `adapters/browser`, `adapters/apt`, `adapters/apparmor` and `adapters/host` call `os/exec`; only `adapters/browser` calls playwright-go (launch, sandboxed, and `InstallDeps` — no `playwright.Install`, security audit H2); only `adapters/download` makes HTTP calls, and only `setup` uses it; only `adapters/sqlite` opens SQLite; only `adapters/mcpserver` and `cmd/screencaster-mcp` use the MCP SDK.
+- Only `adapters/tts/piper`, `adapters/assembler`, `adapters/browser`, `adapters/apt`, `adapters/apparmor` and `adapters/host` call `os/exec`; only `adapters/browser` calls playwright-go (launch, sandboxed, and `InstallDeps` — no `playwright.Install`, security audit H2); only `adapters/download` (used by `setup`) and `adapters/reach` (`check_url`) make HTTP calls; only `adapters/sqlite` opens SQLite; only `adapters/mcpserver` and `cmd/screencaster-mcp` use the MCP SDK.
 - `cmd/screencaster` imports neither the MCP server nor the job store.
 - Domain rules (validation, language and voice resolution) live in `domain`, never in `main` or a handler.
 - Paths (`outputDir`, card images) come from the demo script via `renderer.Plan` (the `explore_page` handler gets them from its input) and are passed down. No package reads env vars or the working directory itself; `main` passes `os.Getenv` and the working directory to `wire.TTS` and `wire.InstallDir`. **Deviation:** `wire.launcher` reads `PLAYWRIGHT_DRIVER_PATH` and `PLAYWRIGHT_BROWSERS_PATH` and sets the latter, because the driver process reads it from this process's environment and both mains and the explorer launch browsers (decision 77).
@@ -154,7 +162,7 @@ Go has no inheritance. The rule is about not rebuilding it.
 - **Fail early.** Validate script, narration, voices and storageState before starting a browser or Piper (FR-002, BR-011).
 - **Cleanup.** Temp files go under `.screencaster/tmp/<runId>/` and are removed with `defer` on success and abort. Write to `outputDir` only in the final publish step. Never open an existing output for writing (BR-006).
 - **Subprocesses.** `exec.CommandContext`, stdout and stderr captured, never inherited. Keep the last lines of stderr for error messages.
-- **Determinism.** No LLM calls, nothing random in anything that affects output, no HTTP client on the render path (BR-001, NFR-003); the one HTTP client, in `adapters/download`, serves only `setup`.
+- **Determinism.** No LLM calls, nothing random in anything that affects output, no HTTP client on the render path (BR-001, NFR-003); the HTTP clients, `adapters/download` (only `setup`) and `adapters/reach` (only the `check_url` tool, never a render), are the two named exceptions.
 - **API surface.** Everything lives under `internal/`, so nothing is importable from outside the module. Inside it, keep exported names few and documented.
 - **Comments.** Explain why, not what. Non-obvious choices (t0 after the sync marker, forced 30 fps) get one comment pointing to the ARCHITECTURE section or decision number.
 - **Tests.** Table-driven, one behaviour per case, names state the rule (`TestLanguages_overrideBeatsScript`). Reference the BR/FR when a test enforces one.
@@ -197,6 +205,7 @@ Everything not in this table is a review point.
 - Sync marker drift (Decision 80, ARCHITECTURE §17.1): narration is placed `narrationLag` = 70 ms after its step starts. The value was taken from 6 earlier renders (11–134 ms), not from a 20-run calibration; 5 renders then gave −13 to 80 ms, and the 20-of-20 run was not done. The 80 ms maximum leaves 20 ms to `maxDrift` (±100 ms, FR-007), so a slower CI machine can still flake. `goto` (waits for the load) is not measured or covered by the gate. Calibrate over 20 runs, then confirm the CI `e2e` job; the bound stays ±100 ms.
 - The CI `e2e` job has no Docker layer cache: buildx's cache needs a driver that cannot see the locally built `screencaster-dev-base`. Every run builds both images. Add a registry-backed cache if the minutes hurt.
 - `synthesizeAll` has pool machinery (semaphore, lowest-failure tracking) that `ttsWorkers = 1` never uses (Decision 71). It is a KISS/YAGNI cost kept for a longer script that may show the 1.3× speedup; delete it if none does.
+- `playwrightKeys` follows the pinned Playwright driver's US keyboard layout (Decision 91); refresh it together with the playwright-core pin in `pins.env`. One character is always accepted here, though the driver only knows US-layout characters, so such a letter fails at press time.
 - `explore_page` may overlap a render (Decision 44). If timing jitters, add one shared browser semaphore at the launch point.
 - `modernc.org/sqlite` is pinned to v1.50.0 in `go.mod`. Go moved to 1.26.10 in this work (and to 1.26.11 for GO-2026-6859) (security audit H1), so v1.60+ now builds too, but bumping it was explicitly out of this plan's scope; it remains a straightforward follow-up.
 - The `>> nth=<i>` suffix from `explore_page` assumes the matches appear in the snapshot in DOM order. It holds for ordinary pages; a page that reorders elements visually only is not covered.

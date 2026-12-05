@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,9 +13,10 @@ import (
 
 // get_render_status is a contract with MCP clients: these goldens were captured
 // before the status types stopped reusing the domain types, and must not
-// change (FR-013). The SDK writes the text content with sorted keys.
+// change (FR-013) apart from the output path, which is relative to the project
+// directory since decision 93 (the fixture stores an absolute one). The SDK writes the text content with sorted keys.
 const (
-	goldenSucceeded = `{"createdAt":"2026-10-03T10:15:00Z","finishedAt":"2026-10-03T10:15:00Z","jobId":"job-a","outputs":[{"durationMs":900,"lang":"en","path":"/work/output/x.mp4"}],"script":"demos/ok.yaml","startedAt":"2026-10-03T10:15:00Z","status":"succeeded"}`
+	goldenSucceeded = `{"createdAt":"2026-10-03T10:15:00Z","finishedAt":"2026-10-03T10:15:00Z","jobId":"job-a","outputs":[{"durationMs":900,"lang":"en","path":"output/x.mp4"}],"script":"demos/ok.yaml","startedAt":"2026-10-03T10:15:00Z","status":"succeeded"}`
 	goldenFailed    = `{"createdAt":"2026-10-03T10:15:00Z","error":{"action":"click","lang":"en","message":"timeout","step":2,"target":"#new"},"finishedAt":"2026-10-03T10:15:00Z","jobId":"job-b","script":"demos/ok.yaml","startedAt":"2026-10-03T10:15:00Z","status":"failed"}`
 	goldenQueued    = `{"createdAt":"2026-10-03T10:15:00Z","jobId":"job-c","position":1,"script":"demos/ok.yaml","status":"queued"}`
 )
@@ -29,7 +31,7 @@ func TestGetRenderStatus_jsonIsByteForByteStable(t *testing.T) {
 			step := 2
 			return nil, &failure.Failure{Step: &step, Lang: "en", Action: "click", Target: "#new", Message: "timeout"}
 		}
-		return []renderer.Output{{Lang: "en", Path: "/work/output/x.mp4", DurationMs: 900}}, nil
+		return []renderer.Output{{Lang: "en", Path: filepath.Join(e.work, "output", "x.mp4"), DurationMs: 900}}, nil
 	}
 	for range 2 {
 		decode[renderOut](t, e.call(t, "render_video", map[string]any{"script": "demos/ok.yaml"}))

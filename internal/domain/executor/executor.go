@@ -96,6 +96,9 @@ func (e *Executor) dispatch(ctx context.Context, a script.Action) error {
 	case script.WaitFor:
 		return e.page.WaitVisible(a.Selector)
 	case script.Pause:
+		// A declared sleep is bounded by its own value and the script caps
+		// (script.MaxWaitMs, script.MaxTotalWaitMs), not by ActionTimeout:
+		// BR-004's 30 s bound is for page actions (decision 92).
 		return sleep(ctx, a.D)
 	}
 	return fmt.Errorf("unknown action %T", a)
