@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +22,7 @@ import (
 	"screencaster/internal/adapters/sqlite"
 	"screencaster/internal/app/explorer"
 	"screencaster/internal/app/jobs"
+	"screencaster/internal/app/reach"
 	"screencaster/internal/app/renderer"
 	"screencaster/internal/domain/executor"
 	"screencaster/internal/domain/script"
@@ -52,6 +54,9 @@ func (fakePage) Count(string) (int, error)     { return 1, nil }
 func (fakePage) Title() (string, error)        { return "Projects", nil }
 func (fakePage) URL() string                   { return "http://app/projects" }
 
+// testHostAddress is the Deps.HostAddress every test server gets.
+const testHostAddress = "172.17.0.1"
+
 type env struct {
 	work   string
 	store  *sqlite.Store
@@ -61,7 +66,14 @@ type env struct {
 	cat    voices.Catalog
 	// launched records what the explorer's browser was opened with.
 	launched []explorer.LaunchOptions
+	// probe is what check_url's one request does; nil answers 200.
+	probe func(ctx context.Context, u *url.URL) (reach.Response, error)
 }
+
+// probeFunc adapts a function to reach.Prober.
+type probeFunc func(ctx context.Context, u *url.URL) (reach.Response, error)
+
+func (f probeFunc) Probe(ctx context.Context, u *url.URL) (reach.Response, error) { return f(ctx, u) }
 
 // catalog is a provider catalog of the named voices with the en and pl
 // defaults; the language is the name up to the first "_".
@@ -100,9 +112,16 @@ func newEnvAt(t *testing.T, now func() time.Time) *env {
 			e.launched = append(e.launched, o)
 			return fakePage{}, nil
 		}},
-		Files:  osfs.FS{},
-		Voices: func() (voices.Catalog, error) { return e.cat, nil },
-		NewID:  func() string { return "job-" + string(rune('a'+n.Add(1)-1)) },
+		Files:       osfs.FS{},
+		Voices:      func() (voices.Catalog, error) { return e.cat, nil },
+		NewID:       func() string { return "job-" + string(rune('a'+n.Add(1)-1)) },
+		HostAddress: testHostAddress,
+		Reach: reach.Checker{HostAddress: testHostAddress, Prober: probeFunc(func(ctx context.Context, u *url.URL) (reach.Response, error) {
+			if e.probe == nil {
+				return reach.Response{Status: 200, StatusText: "OK", FinalURL: u.String()}, nil
+			}
+			return e.probe(ctx, u)
+		})},
 	}, "test")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -182,7 +201,7 @@ func TestServer_listsToolsAndPrompt(t *testing.T) {
 		}
 	}
 	slices.Sort(tools)
-	if want := []string{"explore_page", "get_options", "get_render_status", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
+	if want := []string{"check_url", "explore_page", "get_options", "get_render_status", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
 		t.Errorf("tools = %v, want %v", tools, want)
 	}
 
@@ -445,6 +464,32 @@ func TestRenderVideo_secondJobWhileRunningHasPositionOne(t *testing.T) {
 }
 
 // FR-013 AC.
+// Output paths are shown relative to the project directory in every layout, so
+// the developer opens <project>/<path> on the host; a path outside the project
+// stays as stored (decision 93).
+func TestRelativeOutput(t *testing.T) {
+	const work = "/work"
+	tests := []struct {
+		name, abs, want string
+	}{
+		{"task layout", "/work/.screencaster/x/output/x.en.20261205-101500.mp4", ".screencaster/x/output/x.en.20261205-101500.mp4"},
+		{"demos layout", "/work/demos/output/x.en.20261205-101500.mp4", "demos/output/x.en.20261205-101500.mp4"},
+		{"screenshots", "/work/demos/output/x/screenshots/01.png", "demos/output/x/screenshots/01.png"},
+		{"the project directory itself", "/work", "."},
+		{"outside the project", "/elsewhere/x.mp4", "/elsewhere/x.mp4"},
+		{"sibling with the project as a name prefix", "/work2/x.mp4", "/work2/x.mp4"},
+		{"a file named like a parent", "/work/..x/y.mp4", "..x/y.mp4"},
+		{"already relative", "demos/output/x.mp4", "demos/output/x.mp4"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := relativeOutput(work, tt.abs); got != tt.want {
+				t.Errorf("relativeOutput(%q, %q) = %q, want %q", work, tt.abs, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestGetRenderStatus_unknownJob(t *testing.T) {
 	e := newEnv(t)
 	res := e.call(t, "get_render_status", map[string]any{"jobId": "nope"})
@@ -484,6 +529,9 @@ func TestGetOptions(t *testing.T) {
 		}
 		if !slices.Equal(o.ExistingDemo, []string{"demo-one"}) {
 			t.Errorf("existingDemos = %v, want only the valid demo", o.ExistingDemo)
+		}
+		if o.HostAddress != testHostAddress {
+			t.Errorf("hostAddress = %q, want %q", o.HostAddress, testHostAddress)
 		}
 		raw, err := json.Marshal(o)
 		if err != nil {
@@ -630,7 +678,7 @@ func TestPrompt_createDemo(t *testing.T) {
 	for i, want := range []string{
 		"1. Call `get_options`",
 		"2. Interview the developer, one question per call with `AskUserQuestion`",
-		"3. Explore the running app with `explore_page`",
+		"3. Call `check_url` with the app's URL",
 		"4. Write the storyboard in plain language",
 		"5. Write the demo to `.screencaster/<name>/schema/<name>.yaml`",
 		"6. Call `render_video`",
@@ -687,6 +735,9 @@ func TestPrompt_createDemo(t *testing.T) {
 		"`../../helpers/<file>`",
 		"Docker bridge address",
 		"never on all interfaces",
+		"`hostAddress`, the address the app's browser reaches",
+		"Then explore the running app with `explore_page`",
+		"check that it answers with `check_url`",
 		"Stop the mock, also when the job failed",
 		"is not `tmp`, `helpers` or `manual`",
 		".screencaster/<name>/output/<name>/screenshots/",
@@ -733,6 +784,8 @@ func TestHandlers_writeNothingToStdout(t *testing.T) {
 	e.call(t, "take_screenshots", map[string]any{"script": "demos/ok.yaml"})
 	e.call(t, "get_render_status", map[string]any{"jobId": "job-a"})
 	e.call(t, "get_options", map[string]any{})
+	e.call(t, "check_url", map[string]any{"url": "http://" + testHostAddress + ":3000/"})
+	e.call(t, "check_url", map[string]any{"url": "/relative"})
 	e.call(t, "explore_page", map[string]any{"url": "http://app/"})
 	if _, err := e.cs.GetPrompt(context.Background(), &mcp.GetPromptParams{Name: "create_demo"}); err != nil {
 		t.Fatal(err)

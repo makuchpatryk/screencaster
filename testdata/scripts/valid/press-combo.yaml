@@ -1,0 +1,6 @@
+name: demo
+steps:
+  - goto: http://host.docker.internal:3000/
+  - press: Control+a
+  - press: a
+  - press: Enter

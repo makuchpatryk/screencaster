@@ -57,9 +57,13 @@ func TestParse_validSamples(t *testing.T) {
 		{"valid/cards-true.yaml", nil, 1},
 		{"valid/screenshots-areas.yaml", nil, 6},
 		{"valid/screenshots-annotate.yaml", nil, 4},
+		{"valid/screenshots-subtitles-off.yaml", nil, 6},
+		{"valid/screenshots-step-subtitles-off.yaml", nil, 2},
 		{"valid/subtitles-on.yaml", nil, 1},
 		{"valid/subtitles-styled.yaml", nil, 1},
 		{"valid/subtitles-step-off.yaml", nil, 2},
+		{"valid/press-combo.yaml", nil, 4},
+		{"valid/wait-long.yaml", nil, 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
@@ -231,6 +235,8 @@ func TestParse_invalidSamples(t *testing.T) {
 		{"invalid/two-actions.yaml", "/steps/0", oneAction},
 		{"invalid/no-action.yaml", "/steps/0", oneAction},
 		{"invalid/press-object-without-key.yaml", "/steps/0/press", "key"},
+		{"invalid/press-unknown-key.yaml", "/steps/1/press", `unknown key "Down": did you mean "ArrowDown"?`},
+		{"invalid/wait-total-over-cap.yaml", "/steps/4/wait", "add up to 960000 ms, over the 900000 ms limit per script (15 min)"},
 		{"invalid/fill-missing-value.yaml", "/steps/0/fill", "value"},
 		{"invalid/baseurl-removed.yaml", "/baseUrl", baseURLRemovedHint},
 		{"invalid/goto-relative.yaml", "/steps/0/goto", "goto must be an absolute http or https URL: /projects"},
@@ -287,6 +293,8 @@ func TestParse_oneRootCausePerBrokenStep(t *testing.T) {
 	}{
 		{"invalid/scroll-y-and-selector.yaml", "/steps/0/scroll"},
 		{"invalid/wait-zero.yaml", "/steps/1/wait"},
+		{"invalid/press-unknown-key.yaml", "/steps/1/press"},
+		{"invalid/wait-total-over-cap.yaml", "/steps/4/wait"},
 		{"invalid/unknown-action.yaml", "/steps/0"},
 		{"invalid/unknown-step-field.yaml", "/steps/0"},
 		{"invalid/two-actions.yaml", "/steps/0"},
@@ -378,12 +386,21 @@ func TestParse_eachActionShape(t *testing.T) {
 		{`press: Enter`, Press{Key: "Enter"}, ""},
 		{`press: {key: Enter, selector: "#q"}`, Press{Key: "Enter", Selector: "#q"}, ""},
 		{`press: ""`, nil, "/steps/0/press"},
+		{`press: Control+a`, Press{Key: "Control+a"}, ""},
+		{`press: Down`, nil, "/steps/0/press"},
+		{`press: {key: Down, selector: "#q"}`, nil, "/steps/0/press"},
+		{`press: enter`, nil, "/steps/0/press"},
+		{`press: Esc`, nil, "/steps/0/press"},
+		{`press: Ctrl+a`, nil, "/steps/0/press"},
 		{`scroll: ".footer"`, ScrollInto{Selector: ".footer"}, ""},
 		{`scroll: {y: 400}`, ScrollTo{Y: 400}, ""},
 		{`scroll: {y: 1.5}`, nil, "/steps/0/scroll/y"},
 		{`wait: 500`, Pause{D: 500 * time.Millisecond}, ""},
 		{`wait: ".toast"`, WaitFor{Selector: ".toast"}, ""},
-		{`wait: 30001`, nil, "/steps/0/wait"},
+		{`wait: 30001`, Pause{D: 30001 * time.Millisecond}, ""}, // above the old 30 s limit (decision 92)
+		{`wait: 120000`, Pause{D: 120 * time.Second}, ""},
+		{`wait: 300000`, Pause{D: 300 * time.Second}, ""},
+		{`wait: 300001`, nil, "/steps/0/wait"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.step, func(t *testing.T) {
@@ -400,6 +417,108 @@ func TestParse_eachActionShape(t *testing.T) {
 			var ve failure.ValidationErrors
 			if !errors.As(err, &ve) || len(ve) != 1 || ve[0].Pointer != tt.pointer {
 				t.Errorf("Parse() error = %v, want one error at %s", err, tt.pointer)
+			}
+		})
+	}
+}
+
+// One wait is capped at MaxWaitMs and the explicit waits of a script at
+// MaxTotalWaitMs; the error sits at the step where the running sum first
+// crosses the cap, and a selector wait counts for nothing (decision 92).
+func TestParse_explicitWaitTotal(t *testing.T) {
+	steps := func(waits ...string) string {
+		var b strings.Builder
+		for _, w := range waits {
+			b.WriteString("  - wait: " + w + "\n")
+		}
+		return b.String()
+	}
+	tests := []struct {
+		name    string
+		head    string
+		steps   string
+		wantPtr string // empty: valid
+		wantMsg string // substring
+	}{
+		{"three at the single limit, exactly the cap", "name: demo\n", steps("300000", "300000", "300000"), "", ""},
+		{"four of 240000 cross at the fourth", "name: demo\n", steps("240000", "240000", "240000", "240000"), "/steps/3/wait",
+			"explicit waits add up to 960000 ms, over the 900000 ms limit per script (15 min): shorten or remove waits"},
+		{"one error however many waits follow", "name: demo\n", steps("300000", "300000", "300000", "1", "1"), "/steps/3/wait", "add up to 900001 ms"},
+		{"selector waits are not counted", "name: demo\n", steps(`"#x"`, `"#x"`, `"#x"`, `"#x"`), "", ""},
+		{"selector waits do not move the crossing", "name: demo\n", steps("300000", `"#x"`, "300000", "300000", "1"), "/steps/4/wait", ""},
+		{"a screenshots script obeys the same total", "name: demo\ntype: screenshots\n",
+			steps("300000", "300000", "300000", "1") + "  - screenshot: true\n", "/steps/3/wait", "limit per script"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.head + "steps:\n" + tt.steps))
+			if tt.wantPtr == "" {
+				if err != nil {
+					t.Fatalf("Parse() error = %v, want none", err)
+				}
+				return
+			}
+			var ve failure.ValidationErrors
+			if !errors.As(err, &ve) || len(ve) != 1 || ve[0].Pointer != tt.wantPtr {
+				t.Fatalf("Parse() error = %v, want one error at %s", err, tt.wantPtr)
+			}
+			if !strings.Contains(ve[0].Message, tt.wantMsg) {
+				t.Errorf("message = %q, want it to contain %q", ve[0].Message, tt.wantMsg)
+			}
+		})
+	}
+}
+
+// The schema's `maximum` is what tool descriptions tell Claude; Go enforces
+// MaxWaitMs. One test keeps the two numbers equal.
+func TestSchema_waitMaximumEqualsMaxWaitMs(t *testing.T) {
+	var doc struct {
+		Defs struct {
+			Step struct {
+				Properties struct {
+					Wait struct {
+						Then struct {
+							Maximum int `json:"maximum"`
+						} `json:"then"`
+					} `json:"wait"`
+				} `json:"properties"`
+			} `json:"step"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(SchemaJSON(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Defs.Step.Properties.Wait.Then.Maximum; got != MaxWaitMs {
+		t.Errorf("schema wait maximum = %d, MaxWaitMs = %d", got, MaxWaitMs)
+	}
+	if MaxTotalWaitMs < MaxWaitMs {
+		t.Errorf("MaxTotalWaitMs = %d is below MaxWaitMs = %d", MaxTotalWaitMs, MaxWaitMs)
+	}
+}
+
+// A press key is checked by name at queue time and never auto-corrected: the
+// error carries the Playwright name as a hint (decision 91).
+func TestParse_pressKeyHints(t *testing.T) {
+	tests := []struct {
+		step string
+		want string // the whole message
+	}{
+		{`press: Down`, `unknown key "Down": did you mean "ArrowDown"?`},
+		{`press: {key: Down, selector: "#q"}`, `unknown key "Down": did you mean "ArrowDown"?`},
+		{`press: enter`, `unknown key "enter": did you mean "Enter"?`},
+		{`press: Esc`, `unknown key "Esc": did you mean "Escape"?`},
+		{`press: Ctrl+a`, `unknown key "Ctrl+a": did you mean "Control+a"?`},
+		{`press: Foo`, `unknown key "Foo": ` + keyGeneric},
+	}
+	for _, tt := range tests {
+		t.Run(tt.step, func(t *testing.T) {
+			_, err := Parse([]byte("name: demo\nsteps:\n  - " + tt.step + "\n"))
+			var ve failure.ValidationErrors
+			if !errors.As(err, &ve) || len(ve) != 1 || ve[0].Pointer != "/steps/0/press" {
+				t.Fatalf("Parse() error = %v, want one error at /steps/0/press", err)
+			}
+			if ve[0].Message != tt.want {
+				t.Errorf("message = %q, want %q", ve[0].Message, tt.want)
 			}
 		})
 	}
@@ -641,6 +760,8 @@ func TestParseSteps_appliesTheScriptRules(t *testing.T) {
 		{"scroll to zero", []string{`{"scroll": {"y": 0}}`}, ""},
 		{"click without selector", []string{`{"goto": "http://x/"}`, `{"click": ""}`}, "/steps/1/click"},
 		{"relative goto", []string{`{"goto": "/p"}`}, "/steps/0/goto"},
+		{"press with an unknown key", []string{`{"press": "Down"}`}, "/steps/0/press"},
+		{"press with a Playwright key", []string{`{"press": "ArrowDown"}`}, ""},
 		{"unknown action", []string{`{"drag": "#a"}`}, "/steps/0"},
 		{"old form", []string{`{"action": "click", "selector": "#a"}`}, "/steps/0"},
 	}
@@ -746,6 +867,8 @@ func TestScript_kindDefaultsToVideo(t *testing.T) {
 	}{
 		{"valid/default-langs.yaml", TypeVideo},
 		{"valid/screenshots-areas.yaml", TypeScreenshots},
+		{"valid/screenshots-subtitles-off.yaml", TypeScreenshots},
+		{"valid/screenshots-step-subtitles-off.yaml", TypeScreenshots},
 	}
 	for _, tt := range tests {
 		s, err := Parse(readSample(t, tt.file))
@@ -787,8 +910,10 @@ func TestCheckType_rules(t *testing.T) {
 			failure.ValidationErrors{{Pointer: "/intro", Message: "intro is not allowed in a screenshots script"}}},
 		{"screenshots, subtitles true", Script{Type: TypeScreenshots, Steps: []Step{shot}, Subtitles: &Subtitles{}},
 			failure.ValidationErrors{{Pointer: "/subtitles", Message: "subtitles is not allowed in a screenshots script"}}},
-		{"screenshots, step subtitles off", Script{Type: TypeScreenshots, Steps: []Step{{Action: Screenshot{}, NoSubtitles: true}}},
-			failure.ValidationErrors{{Pointer: "/steps/0/subtitles", Message: "subtitles is not allowed in a screenshots script"}}},
+		{"screenshots, subtitles object", Script{Type: TypeScreenshots, Steps: []Step{shot}, Subtitles: &Subtitles{Size: 20}},
+			failure.ValidationErrors{{Pointer: "/subtitles", Message: "subtitles is not allowed in a screenshots script"}}},
+		{"screenshots, subtitles false", Script{Type: TypeScreenshots, Steps: []Step{shot}, Subtitles: &Subtitles{Off: true}}, nil}, // decision 90
+		{"screenshots, step subtitles off", Script{Type: TypeScreenshots, Steps: []Step{{Action: Screenshot{}, NoSubtitles: true}}}, nil},
 		{"screenshots, every video field", Script{
 			Type: TypeScreenshots, Steps: []Step{shot},
 			Languages: []string{"en"}, Voices: map[string]string{"en": "v"}, Intro: &Bookend{Off: true}, Outro: &Bookend{}, Subtitles: &Subtitles{Off: true},
@@ -797,7 +922,6 @@ func TestCheckType_rules(t *testing.T) {
 			{Pointer: "/voices", Message: "voices is not allowed in a screenshots script"},
 			{Pointer: "/intro", Message: "intro is not allowed in a screenshots script"},
 			{Pointer: "/outro", Message: "outro is not allowed in a screenshots script"},
-			{Pointer: "/subtitles", Message: "subtitles is not allowed in a screenshots script"},
 		}},
 	}
 	for _, tt := range tests {

@@ -14,9 +14,11 @@ import (
 	"screencaster/internal/adapters/assembler"
 	"screencaster/internal/adapters/browser"
 	"screencaster/internal/adapters/osfs"
+	reachclient "screencaster/internal/adapters/reach"
 	"screencaster/internal/adapters/tts"
 	"screencaster/internal/adapters/tts/piper"
 	"screencaster/internal/app/explorer"
+	"screencaster/internal/app/reach"
 	"screencaster/internal/app/renderer"
 	"screencaster/internal/domain/recorder"
 	"screencaster/internal/domain/shooter"
@@ -80,6 +82,13 @@ func NewDeps(eng tts.Engine, runID func() string) (renderer.Deps, error) {
 // (FR-017).
 func Explorer() explorer.Explorer {
 	return explorer.Explorer{Launch: launchExploration}
+}
+
+// Reach returns the check_url logic over the guarded HTTP client (FR-022).
+// hostAddress is the address found at startup; it is the one name besides
+// localhost and host.docker.internal a check may use (decision 94).
+func Reach(hostAddress string) reach.Checker {
+	return reach.Checker{Prober: reachclient.Client{HostAddress: hostAddress}, HostAddress: hostAddress}
 }
 
 // launchRecording opens a recorded session with the cursor overlay and the

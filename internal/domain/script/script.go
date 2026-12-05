@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -64,6 +65,18 @@ func (s Script) Kind() string { return cmp.Or(s.Type, TypeVideo) }
 // DefaultCardMs is how long a start or end card is shown unless the script
 // says otherwise (ARCHITECTURE §5, decision 63).
 const DefaultCardMs = 3000
+
+// The explicit-wait limits (FR-002, decision 92). One `wait: <ms>` sleeps at
+// most MaxWaitMs, and the explicit waits of one script add up to at most
+// MaxTotalWaitMs. A declared sleep is not a page action, so BR-004's 30 s
+// bound does not apply to it: its own value and these caps bound it. The
+// schema's `maximum` for `wait` equals MaxWaitMs (a test holds them equal).
+// The total cap counts only `wait: <ms>`; page actions and `wait: <selector>`
+// add up to 30 s each on top, so this is not the script's total time.
+const (
+	MaxWaitMs      = 300000
+	MaxTotalWaitMs = 900000
+)
 
 // Bookend is the start or end card. A nil *Bookend in Script means the key was
 // not mentioned, which means no card (decision 81). Off is an explicit
@@ -233,8 +246,12 @@ func Parse(data []byte) (Script, error) {
 	if err := json.Unmarshal(jsonData, &s); err != nil {
 		return Script{}, fmt.Errorf("decode script: %w", err)
 	}
-	// The schema only says "non-empty string"; the URL rule lives in Go.
-	if errs := append(gotoErrors(s), checkType(s)...); len(errs) > 0 {
+	// The schema only says "non-empty string"; the URL rule lives in Go, and
+	// so do the key names and the explicit-wait total (decisions 91, 92).
+	errs := append(gotoErrors(s), checkType(s)...)
+	errs = append(errs, pressErrors(s)...)
+	errs = append(errs, waitErrors(s)...)
+	if len(errs) > 0 {
 		return Script{}, errs
 	}
 	return s, nil
@@ -252,6 +269,29 @@ func gotoErrors(s Script) failure.ValidationErrors {
 		}
 	}
 	return errs
+}
+
+// waitErrors reports the step where the explicit waits (`wait: <ms>`) of a
+// script first add up to more than MaxTotalWaitMs, once, so a script with many
+// long sleeps fails before any work (decision 92). `wait: <selector>` is not
+// counted.
+func waitErrors(s Script) failure.ValidationErrors {
+	var total time.Duration
+	for i, st := range s.Steps {
+		p, ok := st.Action.(Pause)
+		if !ok {
+			continue
+		}
+		total += p.D
+		if total.Milliseconds() > MaxTotalWaitMs {
+			return failure.ValidationErrors{{
+				Pointer: fmt.Sprintf("/steps/%d/wait", i),
+				Message: fmt.Sprintf("explicit waits add up to %d ms, over the %d ms limit per script (%d min): shorten or remove waits",
+					total.Milliseconds(), MaxTotalWaitMs, MaxTotalWaitMs/60000),
+			}}
+		}
+	}
+	return nil
 }
 
 // checkType holds the rules that tie the script type to the fields and steps
@@ -283,7 +323,9 @@ func checkType(s Script) failure.ValidationErrors {
 		{"voices", s.Voices != nil},
 		{"intro", s.Intro != nil},
 		{"outro", s.Outro != nil},
-		{"subtitles", s.Subtitles != nil},
+		// `subtitles: false` is a no-op here; only turning the track on is
+		// refused (FR-020, decision 90).
+		{"subtitles", s.Subtitles != nil && !s.Subtitles.Off},
 	} {
 		if f.set {
 			add("/"+f.name, f.name+" is not allowed in a screenshots script")
@@ -292,9 +334,6 @@ func checkType(s Script) failure.ValidationErrors {
 	for i, st := range s.Steps {
 		if st.Narration != nil {
 			add(fmt.Sprintf("/steps/%d/narration", i), "narration is not allowed in a screenshots script")
-		}
-		if st.NoSubtitles {
-			add(fmt.Sprintf("/steps/%d/subtitles", i), "subtitles is not allowed in a screenshots script")
 		}
 	}
 	if !slices.ContainsFunc(s.Steps, isShot) {

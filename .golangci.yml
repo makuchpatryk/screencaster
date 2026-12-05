@@ -66,6 +66,18 @@ linters:
           deny:
             - pkg: modernc.org/sqlite
               desc: only adapters/sqlite opens SQLite
+        http-only-in-download-and-reach:
+          files:
+            - "$all"
+            - "!**/internal/adapters/download/**"
+            - "!**/internal/adapters/reach/**"
+            # http.DetectContentType only, no request (the card image's MIME type).
+            - "!**/internal/adapters/browser/**"
+            # The e2e fixture app is an httptest server.
+            - "!**/tests/e2e/**"
+          deny:
+            - pkg: net/http
+              desc: only adapters/download (setup) and adapters/reach (check_url) make HTTP requests (NFR-003, decision 94)
         mcp-sdk-only-in-server:
           files: ["$all", "!**/internal/adapters/mcpserver/**", "!**/cmd/screencaster-mcp/**"]
           deny:

@@ -1,6 +1,7 @@
-// Package host answers `screencaster setup`'s questions about the machine. It
-// implements setup.Host; LookPath is why it is one of the packages that import
-// os/exec (decision 77).
+// Package host answers questions about the machine: `screencaster setup`'s
+// (it implements setup.Host; LookPath is why it is one of the packages that
+// import os/exec, decision 77) and the MCP server's, the address the app's
+// browser reaches the developer's machine by (gateway.go, decision 94).
 package host
 
 import (

@@ -132,6 +132,35 @@ func TestPrepare_screenshotsRejectASubtitlesOverride(t *testing.T) { // FR-021
 	}
 }
 
+// The MCP worker replays the stored resolved flag, `false` for a screenshots
+// job, as the override (decision 90).
+func TestPrepare_screenshotsAcceptAnOffSubtitlesOverride(t *testing.T) {
+	dir, files := workDir(shotsScript)
+	req := request(dir)
+	off := false
+	req.Subtitles = &off
+
+	plan, err := Prepare(req, stock, files)
+	if err != nil {
+		t.Fatalf("Prepare() error = %v, want none", err)
+	}
+	if plan.Subtitles != nil {
+		t.Errorf("Subtitles = %+v, want none", plan.Subtitles)
+	}
+}
+
+func TestPrepare_screenshotsAcceptAScriptWithSubtitlesOff(t *testing.T) { // decision 90
+	dir, files := workDir(strings.Replace(shotsScript, "type: screenshots\n", "type: screenshots\nsubtitles: false\n", 1))
+
+	plan, err := Prepare(request(dir), stock, files)
+	if err != nil {
+		t.Fatalf("Prepare() error = %v, want none", err)
+	}
+	if plan.Subtitles != nil {
+		t.Errorf("Subtitles = %+v, want none", plan.Subtitles)
+	}
+}
+
 func TestPrepare_screenshotsKeepTheOutputDirCheck(t *testing.T) {
 	dir, files := workDir(strings.Replace(shotsScript, "type: screenshots\n", "type: screenshots\noutputDir: ../../elsewhere\n", 1))
 
@@ -176,6 +205,41 @@ func TestRender_screenshotsPublishToAStableFolder(t *testing.T) { // decision 73
 	}
 	if files.exists(filepath.Join(dir, ".screencaster", "tmp", "run1")) {
 		t.Error("temp dir still exists")
+	}
+}
+
+// A screenshots render ignores subtitles however the off flag arrives: the
+// worker's stored override, a script key, or nothing (decision 90).
+func TestRender_screenshotsPublishPNGsWhenSubtitlesAreOff(t *testing.T) {
+	off := false
+	tests := []struct {
+		name     string
+		script   string
+		override *bool
+	}{
+		{"worker override false", shotsScript, &off},
+		{"no key, no override", shotsScript, nil},
+		{"script false", strings.Replace(shotsScript, "type: screenshots\n", "type: screenshots\nsubtitles: false\n", 1), nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, files := workDir(tt.script)
+			f, sh := &fakes{}, &fakeShooter{n: 2}
+			req := request(dir)
+			req.Subtitles = tt.override
+
+			outs, err := Render(context.Background(), shotsDeps(f, sh, files), req)
+			if err != nil {
+				t.Fatalf("Render() error = %v", err)
+			}
+			want := []Output{{Path: shotsOut + "/01.png"}, {Path: shotsOut + "/02.png"}}
+			if !reflect.DeepEqual(outs, want) {
+				t.Errorf("outputs = %+v, want %+v", outs, want)
+			}
+			if got := files.list(shotsOut); !reflect.DeepEqual(got, []string{"01.png", "02.png"}) {
+				t.Errorf("files in %s = %v, want only the PNGs (no subtitle file)", shotsOut, got)
+			}
+		})
 	}
 }
 

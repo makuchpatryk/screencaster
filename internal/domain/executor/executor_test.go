@@ -195,6 +195,24 @@ func TestRun_canceledContextStopsBeforeTouchingThePage(t *testing.T) {
 	}
 }
 
+// BR-004's action bound does not cut a declared sleep short: `wait: <ms>` is
+// bounded by its own value and the script's caps (decision 92).
+func TestRun_waitMsIsNotBoundedByActionTimeout(t *testing.T) {
+	old := ActionTimeout
+	ActionTimeout = 10 * time.Millisecond
+	defer func() { ActionTimeout = old }()
+
+	e := New(&fakePage{}, Mode{})
+	start := time.Now()
+	err := e.Run(context.Background(), 1, script.Step{Action: script.Pause{D: 50 * time.Millisecond}})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want none", err)
+	}
+	if time.Since(start) < 50*time.Millisecond {
+		t.Errorf("slept %v, want the full 50ms", time.Since(start))
+	}
+}
+
 func TestRun_waitMsStopsOnCancel(t *testing.T) {
 	e := New(&fakePage{}, Mode{})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)

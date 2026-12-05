@@ -21,6 +21,7 @@ import (
 	"screencaster/internal/adapters/sqlite"
 	"screencaster/internal/app/explorer"
 	"screencaster/internal/app/jobs"
+	"screencaster/internal/app/reach"
 	"screencaster/internal/app/renderer"
 	"screencaster/internal/domain/failure"
 	"screencaster/internal/domain/script"
@@ -49,11 +50,16 @@ type Deps struct {
 	Voices func() (voices.Catalog, error)
 	// NewID returns a fresh job ID (UUID v4).
 	NewID func() string
+	// Reach does check_url's one guarded request.
+	Reach reach.Checker
+	// HostAddress is the address the app's browser reaches the developer's
+	// machine by, found once at startup (decision 94); "" when undetected.
+	HostAddress string
 }
 
 type handlers struct{ Deps }
 
-// New returns the MCP server with its five tools and one prompt.
+// New returns the MCP server with its six tools and one prompt.
 func New(d Deps, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: version},
 		&mcp.ServerOptions{Logger: slog.Default()})
@@ -63,20 +69,27 @@ func New(d Deps, version string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "take_screenshots", Description: screenshotsDescription()}, h.takeScreenshots)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_render_status",
-		Description: "Status of a render job: queued (with position), running, succeeded (with output paths) or failed (with the failing step).",
+		Description: "Status of a render job: queued (with position), running, succeeded (with output paths, relative to the project directory) or failed (with the failing step).",
 	}, h.renderStatus)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "explore_page",
 		InputSchema: exploreSchema,
 		Description: "Open a page of the app in a fresh browser and return its accessibility tree. " +
 			"Every interactive line ends with `-> <selector>`, a selector that is unique on the page and works unchanged in a script step. " +
-			"`url` must be an absolute http(s) URL, and pass its storageState if the app needs a login. " +
+			"`url` must be an absolute http(s) URL on the app's address (`get_options` returns it as `hostAddress`), and pass its storageState if the app needs a login. " +
 			"`actions` (script steps without narration) are replayed first to reach a deeper page state; a goto there must be absolute too. Every call starts from scratch. " +
 			"A failing action returns an error naming the step plus the snapshot at that point.",
 	}, h.explorePage)
 	mcp.AddTool(s, &mcp.Tool{
+		Name: "check_url",
+		Description: "Check that the app answers at `url` before it goes into a script: one GET from the server's side, the network the browser uses. " +
+			"`url` must be http or https on the app's address (`get_options` returns it as `hostAddress`), localhost, host.docker.internal or a private IP; any other address is refused without a request. " +
+			"Returns the HTTP status (a 404 or 500 still means the app is up), the final URL after up to 3 redirects and the redirect count. " +
+			"A failure to connect says why (refused, timed out, DNS, TLS); the app must listen on 0.0.0.0, not 127.0.0.1, to be reachable from the container.",
+	}, h.checkURL)
+	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_options",
-		Description: "Installed languages and voices (with defaults), audiences, names of existing demos. Call before asking the developer what to render.",
+		Description: "Installed languages and voices (with defaults), audiences, names of existing demos, and `hostAddress`: the address the app's browser reaches the developer's machine by, to use in every goto and explore_page url. Call before asking the developer what to render.",
 	}, h.options)
 
 	s.AddPrompt(&mcp.Prompt{
@@ -96,9 +109,9 @@ func renderDescription() string {
 		"`languages` (e.g. [\"en\",\"pl\"]) overrides the script's `languages` (default [\"en\"]). " +
 		"`subtitles` overrides the script's `subtitles` on/off. " +
 		"The script is validated now; on success the job is queued and its id and queue position are returned. " +
-		"Poll `get_render_status` with the id.\n\n" +
+		"Poll `get_render_status` with the id: its output paths are relative to the project directory.\n\n" +
 		"Rules:\n" +
-		"- Every goto is an absolute http(s) URL, for example http://172.17.0.1:3000/projects. A relative path is rejected.\n" +
+		"- Every goto is an absolute http(s) URL on the app's address, which `get_options` returns as `hostAddress`, for example http://<hostAddress>:3000/projects. A relative path is rejected.\n" +
 		"- Every narrated step needs narration text for every selected language.\n" +
 		"- No login steps: authentication comes from the script's optional `storageState`.\n\n" +
 		"Script format (JSON Schema):\n" + string(script.SchemaJSON()) + "\n\n" +
@@ -111,9 +124,9 @@ func screenshotsDescription() string {
 	return "Queue PNG screenshots of the app instead of a video. `script` is the path of a YAML script with `type: screenshots`, " +
 		"relative to the project directory. Each `screenshot` step captures a PNG (the viewport, the full page, one element or a clip region, " +
 		"optionally annotated with a box, arrow, label or dim) into <outputDir>/<name>/screenshots/01.png, 02.png, ... in step order. " +
-		"A rerun overwrites those files and removes numbered shots it no longer produces. There is no narration, language, voice or card. " +
+		"A rerun overwrites those files and removes numbered shots it no longer produces. There is no narration, language, voice, card or subtitle track (`subtitles: false` is accepted and does nothing). " +
 		"The script is validated now; on success the job is queued and its id and queue position are returned. " +
-		"Poll `get_render_status` with the id: its outputs list the PNG paths. " +
+		"Poll `get_render_status` with the id: its outputs list the PNG paths, relative to the project directory. " +
 		"The full script schema is in render_video's description.\n\n" +
 		"Example script:\n" + string(script.ExampleScreenshotsYAML())
 }
@@ -223,7 +236,9 @@ type statusOut struct {
 // outputOut and errorOut are the tool's JSON for renderer.Output and
 // failure.Failure; the domain types carry no tags (ARCHITECTURE §9).
 // A video output always has a language and a duration; a screenshot has
-// neither, so both are omitted when empty.
+// neither, so both are omitted when empty. Path is relative to the project
+// (working) directory, whatever the layout; the store keeps it absolute
+// (decision 93).
 type outputOut struct {
 	Lang       string `json:"lang,omitempty"`
 	Path       string `json:"path"`
@@ -238,13 +253,25 @@ type errorOut struct {
 	Message string `json:"message"`
 }
 
-func toStatusOut(j jobs.Job) statusOut {
+// relativeOutput is abs as a slash path relative to workDir, so the developer
+// opens it as <project>/<path> on the host. A path outside workDir (a moved
+// native project's old row) or one that cannot be made relative stays as
+// stored (decision 93).
+func relativeOutput(workDir, abs string) string {
+	rel, err := filepath.Rel(workDir, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return abs
+	}
+	return filepath.ToSlash(rel)
+}
+
+func toStatusOut(j jobs.Job, workDir string) statusOut {
 	out := statusOut{
 		JobID: j.ID, Status: string(j.Status), Script: j.ScriptPath, Position: j.Position,
 		CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
 	}
 	for _, o := range j.Outputs {
-		out.Outputs = append(out.Outputs, outputOut{Lang: o.Lang, Path: o.Path, DurationMs: o.DurationMs})
+		out.Outputs = append(out.Outputs, outputOut{Lang: o.Lang, Path: relativeOutput(workDir, o.Path), DurationMs: o.DurationMs})
 	}
 	if f := j.Error; f != nil {
 		out.Error = &errorOut{Step: f.Step, Lang: f.Lang, Action: f.Action, Target: f.Target, Message: f.Message}
@@ -260,7 +287,7 @@ func (h handlers) renderStatus(ctx context.Context, _ *mcp.CallToolRequest, in s
 	if err != nil {
 		return nil, statusOut{}, err
 	}
-	return nil, toStatusOut(j), nil
+	return nil, toStatusOut(j, h.WorkDir), nil
 }
 
 // ---- explore_page ----
@@ -337,6 +364,38 @@ func (h handlers) explorePage(ctx context.Context, _ *mcp.CallToolRequest, in ex
 	return nil, exploreOut{URL: out.URL, Title: out.Title, Snapshot: out.Snapshot, Truncated: out.Truncated}, nil
 }
 
+// ---- check_url ----
+
+type checkIn struct {
+	URL string `json:"url" jsonschema:"absolute http(s) URL of the app, on the address get_options returns as hostAddress"`
+}
+
+type checkOut struct {
+	URL        string `json:"url"`
+	FinalURL   string `json:"finalUrl"`
+	Status     int    `json:"status"`
+	StatusText string `json:"statusText"`
+	Redirects  int    `json:"redirects"`
+}
+
+// listenHint is added to every connection failure: the usual cause is an app
+// bound to 127.0.0.1, which the container cannot reach.
+const listenHint = " (the app must listen on 0.0.0.0)"
+
+func (h handlers) checkURL(ctx context.Context, _ *mcp.CallToolRequest, in checkIn) (*mcp.CallToolResult, checkOut, error) {
+	resp, err := h.Reach.Check(ctx, in.URL)
+	var unreachable *reach.UnreachableError
+	if errors.As(err, &unreachable) {
+		return nil, checkOut{}, fmt.Errorf("%w%s", err, listenHint)
+	}
+	if err != nil {
+		return nil, checkOut{}, err
+	}
+	return nil, checkOut{
+		URL: in.URL, FinalURL: resp.FinalURL, Status: resp.Status, StatusText: resp.StatusText, Redirects: resp.Redirects,
+	}, nil
+}
+
 // ---- get_options ----
 
 type languageOut struct {
@@ -350,6 +409,8 @@ type optionsOut struct {
 	Languages    []languageOut `json:"languages"`
 	Audiences    []string      `json:"audiences"`
 	ExistingDemo []string      `json:"existingDemos"`
+	// HostAddress is "" when it could not be detected (decision 94).
+	HostAddress string `json:"hostAddress"`
 }
 
 func (h handlers) options(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, optionsOut, error) {
@@ -369,6 +430,7 @@ func (h handlers) options(_ context.Context, _ *mcp.CallToolRequest, _ struct{})
 		Languages:    langs,
 		Audiences:    script.Audiences,
 		ExistingDemo: existingDemos(h.WorkDir),
+		HostAddress:  h.HostAddress,
 	}, nil
 }
 

@@ -1,0 +1,6 @@
+name: shots-step-subtitles-off
+type: screenshots
+steps:
+  - goto: http://host.docker.internal:3000/projects
+  - screenshot: true
+    subtitles: false
