@@ -1,0 +1,11 @@
+name: skip-wait
+steps:
+  - goto: http://host.docker.internal:3000/
+    narration:
+      en: Starting a long job.
+  - click: "#start"
+  - wait: 20000
+    skip: true
+  - click: "#done"
+    narration:
+      en: It finished.

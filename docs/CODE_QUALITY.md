@@ -29,7 +29,7 @@ Prefer the boring solution. Add a dependency or abstraction only when the plain 
 Build for the PRD, not for what might come.
 
 - Delete code with no caller: unused functions, struct fields, config keys, schema properties.
-- Keep PRD §10.3 out: login steps, masking, other formats, cloud TTS, web UI, auto-deletion, CI-triggered renders, a validation-only tool (`get_script_schema` only returns the schema text, decision 96). PNG screenshots are the one format in (decision 72): no JPEG, other sizes, device scale or several annotations per shot.
+- Keep PRD §10.3 out: login steps, masking, other formats, cloud TTS, web UI, auto-deletion, CI-triggered renders, a validation-only tool (`get_script_schema` only returns the schema text, decision 96). PNG screenshots are the one image format of a render (decision 72): no JPEG, other sizes, device scale or several annotations per shot. The derivative tools add a GIF (`mp4_to_gif`) and a JPEG (`contact_sheet`) of a finished MP4 (decisions 105, 106); still no animated WebP or APNG, no GIF script key, no several sheets per call.
 - Keep PRD §10.2 out: slides between steps, overlays in videos, multi-tenancy (the start and end cards are in, decision 63; overlays are in for screenshots only, decision 74, with fixed colours and placement and no styling options). No hooks "for later" beyond what ARCHITECTURE §15 already names.
 - No second TTS engine (the `tts.Engine` seam is ready for one), browser, storage backend or output format. Only languages are open-ended (BR-002).
 - `Recorder`, `Shooter`, `Synthesizer`, `Assembler`, `Cards` and `Files` (in `app/renderer`), `Store` (in `app/jobs`) and `Page`/`Session` (in `domain/executor`/`domain/recorder`/`domain/shooter`) exist as test seams, not for swapping Chromium, ffmpeg, SQLite or the disk. No interface without a test seam. **Deviation:** `tts.Engine` is also a deliberate swap seam for the TTS engine (Decision 65, user choice); it is two methods, with a static switch to pick the adapter.
@@ -70,8 +70,14 @@ Each piece of knowledge has one authoritative place. Two blocks that merely look
 | Host address seen by the browser (`get_options.hostAddress`) | `adapters/host.HostAddress`, found once in `cmd/screencaster-mcp` and passed down; no other code names `172.17.0.1` or `host.docker.internal` as the host (the prompt and docs give one example) |
 | Addresses a check may reach | `domain/netpolicy` (`AllowAddr`, `AllowURL`); the dialer and every redirect hop in `adapters/reach` call it, nothing re-lists ranges |
 | Valid `press` key names and the hint aliases | `domain/script/keys.go` (`playwrightKeys`, `keyAliases`); the schema describes them but cannot check them |
-| Explicit-wait limits (one wait, per-script total) | `script.MaxWaitMs`, `script.MaxTotalWaitMs`; the schema `maximum` is held equal to `MaxWaitMs` by a test |
-| Job statuses and transitions | typed constants in `app/jobs`. Nothing else compares status strings |
+| Explicit-wait limits (one wait, per-script total, page waits) | `script.MaxWaitMs`, `script.MaxTotalWaitMs`, `script.DefaultPageWaitMs`, `script.MaxPageWaitMs`, `script.MinIdleMs`; the schema `maximum`s are held equal to them by tests |
+| Where a long text is cut at a line (snapshot, visible text, timeout evidence) | `executor.Cut`, called by `explorer` and the page waits |
+| The page's visible text and viewport probe | `adapters/browser` (`visibleTextJS`, `viewportShotOptions`); explore and `wait` share them through `executor.Page` |
+| Secret-bearing script fields (`storageState`, `httpCredentials`, `extraHTTPHeaders`) and their rules | `domain/script` (`Parse`, `authErrors`, `ParseAuth`): one parser for the script and `explore_page`; the schema has no value-level check on them, so no message echoes a value |
+| Audio on/off (override > script > on) | `renderer.resolveAudio`, one function; the job stores the resolved value |
+| The frame grid and the cut arithmetic (which frames a skip drops, where later narration moves) | `domain/recorder` (`FrameRate`, `timeline`, `Cut`); the assembler turns the cuts into a filter and recomputes nothing; a test in `wire` keeps `assembler.FPS` equal to `recorder.FrameRate` |
+| GIF and contact-sheet ffmpeg lines, their names and ranges | `adapters/assembler/derive.go` (the argv), `app/derive` (`gifName` rule, ranges, `defaultEvery`, the constants `get_options` lists); the publish rule is `renderer.PublishFile`, the path check `renderer.PathInside`, the ffprobe read `probeSeconds` |
+| Job statuses and transitions | typed constants in `app/jobs` (`Status.Terminal` says which end a job). Nothing else compares status strings |
 | Audience values | `script.Audiences`; a test keeps it equal to the schema enum |
 | Task name rule, the reserved task names and the in-work-dir path check | `script.NamePattern` / `ValidName` (a test keeps the pattern equal to the schema's `name.pattern`), `renderer.IsReservedTask` (also used by `Prepare`), `renderer.PathInside` (also under `ScriptPath`); `create_plan` calls all three and repeats none |
 | How the real tools are wired (ffmpeg, recorder, cards, file system) | `wire.NewDeps`, called by both mains |
@@ -207,6 +213,7 @@ Everything not in this table is a review point.
 - The CI `e2e` job has no Docker layer cache: buildx's cache needs a driver that cannot see the locally built `screencaster-dev-base`. Every run builds both images. Add a registry-backed cache if the minutes hurt.
 - `synthesizeAll` has pool machinery (semaphore, lowest-failure tracking) that `ttsWorkers = 1` never uses (Decision 71). It is a KISS/YAGNI cost kept for a longer script that may show the 1.3× speedup; delete it if none does.
 - `playwrightKeys` follows the pinned Playwright driver's US keyboard layout (Decision 91); refresh it together with the playwright-core pin in `pins.env`. One character is always accepted here, though the driver only knows US-layout characters, so such a letter fails at press time.
+- `wait_for_render` polls the job row every 250 ms (decision 99). Replace it with a broadcast from the worker only if the polling shows up in a profile.
 - `explore_page` may overlap a render (Decision 44). If timing jitters, add one shared browser semaphore at the launch point.
 - `modernc.org/sqlite` is pinned to v1.50.0 in `go.mod`. Go moved to 1.26.10 in this work (and to 1.26.11 for GO-2026-6859) (security audit H1), so v1.60+ now builds too, but bumping it was explicitly out of this plan's scope; it remains a straightforward follow-up.
 - The `>> nth=<i>` suffix from `explore_page` assumes the matches appear in the snapshot in DOM order. It holds for ordinary pages; a page that reorders elements visually only is not covered.

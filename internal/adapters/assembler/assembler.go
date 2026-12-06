@@ -65,6 +65,11 @@ type Subs struct {
 	Lang string
 }
 
+// Cut is a stretch of the recording to drop, in time from the end of the sync
+// marker, on the FPS grid: the frames whose time lies in [Start, End) go
+// (decision 104). It repeats domain/recorder.Cut on purpose; wire maps it.
+type Cut struct{ Start, End time.Duration }
+
 // Input is one language's assembly. Intro and Outro, when not nil, are stills
 // placed before and after the recording; clip offsets are relative to the
 // recording and the assembler shifts them by the intro. Subs, when not nil
@@ -72,7 +77,13 @@ type Subs struct {
 // (FR-021). Title and Comment become MP4 tags when not empty (FR-009.5). Out
 // must not exist yet.
 type Input struct {
-	Webm    string
+	Webm string
+	// Cuts are the stretches of the recording a `skip` wait dropped, in order.
+	// The clip offsets are already positions in the cut video.
+	Cuts []Cut
+	// NoAudio writes a video with no audio stream at all: no clips, no silent
+	// source, no subtitle track (decision 103).
+	NoAudio bool
 	Clips   []Clip
 	Intro   *Still
 	Outro   *Still
@@ -117,16 +128,26 @@ func (f FFmpeg) Assemble(ctx context.Context, in Input) (Output, error) {
 	if _, _, err := run(ctx, f.Bin, buildArgs(in, cut)...); err != nil {
 		return Output{}, err
 	}
-	out, _, err := run(ctx, f.Probe, "-v", "error", "-show_entries", "format=duration",
-		"-of", "default=noprint_wrappers=1:nokey=1", in.Out)
+	sec, err := probeSeconds(ctx, f.Probe, in.Out)
 	if err != nil {
-		return Output{}, fmt.Errorf("ffprobe %s: %w", in.Out, err)
+		return Output{}, err
+	}
+	return Output{DurationMs: int64(math.Round(sec * 1000)), MarkerEnd: cut}, nil
+}
+
+// probeSeconds is the duration ffprobe reads from path's container. Assemble
+// and Duration share it, so the read is one piece of code.
+func probeSeconds(ctx context.Context, probe, path string) (float64, error) {
+	out, _, err := run(ctx, probe, "-v", "error", "-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1", path)
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe %s: %w", path, err)
 	}
 	sec, err := strconv.ParseFloat(strings.TrimSpace(out), 64)
 	if err != nil {
-		return Output{}, fmt.Errorf("ffprobe %s: parse duration %q: %w", in.Out, out, err)
+		return 0, fmt.Errorf("ffprobe %s: parse duration %q: %w", path, out, err)
 	}
-	return Output{DurationMs: int64(math.Round(sec * 1000)), MarkerEnd: cut}, nil
+	return sec, nil
 }
 
 // markerEnd returns the time of the first frame after the sync marker in the
@@ -205,9 +226,9 @@ func buildArgs(in Input, cut time.Duration) []string {
 
 	var graph []string
 	if in.Intro == nil && in.Outro == nil {
-		graph = []string{fmt.Sprintf("[0:v]fps=%d,scale=1920:1080,format=yuv420p[v]", FPS)}
+		graph = []string{fmt.Sprintf("[0:v]fps=%d%s,scale=1920:1080,format=yuv420p[v]", FPS, cutFilter(in.Cuts))}
 	} else {
-		graph = []string{fmt.Sprintf("[0:v]fps=%d,scale=1920:1080,format=yuv420p,setsar=1[main]", FPS)}
+		graph = []string{fmt.Sprintf("[0:v]fps=%d%s,scale=1920:1080,format=yuv420p,setsar=1[main]", FPS, cutFilter(in.Cuts))}
 		var seq []string
 		if in.Intro != nil {
 			args = append(args, stillInput(*in.Intro)...)
@@ -227,10 +248,13 @@ func buildArgs(in Input, cut time.Duration) []string {
 
 	var audio []string
 	subsIdx := -1 // >= 0 once the subs input is added
-	if len(in.Clips) == 0 {
+	switch {
+	case in.NoAudio:
+		// No audio input, map or encoder: the file has one video stream.
+	case len(in.Clips) == 0:
 		args = append(args, "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono")
 		audio = []string{"-map", fmt.Sprintf("%d:a", next), "-shortest"}
-	} else {
+	default:
 		var lead time.Duration
 		if in.Intro != nil {
 			lead = in.Intro.Duration
@@ -254,10 +278,12 @@ func buildArgs(in Input, cut time.Duration) []string {
 
 	args = append(args, "-filter_complex", strings.Join(graph, ";"), "-map", "[v]")
 	args = append(args, audio...)
-	args = append(args,
-		"-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-		"-c:a", "aac", "-b:a", "160k",
-	)
+	args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20")
+	if in.NoAudio {
+		args = append(args, "-an")
+	} else {
+		args = append(args, "-c:a", "aac", "-b:a", "160k")
+	}
 	if subsIdx >= 0 {
 		args = append(args, "-map", fmt.Sprintf("%d:s", subsIdx), "-c:s", "mov_text",
 			"-metadata:s:s:0", "language="+in.Subs.Lang, "-disposition:s:0", "default")
@@ -269,6 +295,28 @@ func buildArgs(in Input, cut time.Duration) []string {
 		args = append(args, "-metadata", "comment="+in.Comment)
 	}
 	return append(args, "-movflags", "+faststart", in.Out)
+}
+
+// cutFilter is the filter that drops the cut frames from the recording, placed
+// after fps so the frame number n is the position on the 30 fps grid, with
+// setpts renumbering the rest so the output stays constant frame rate
+// (decision 50). Empty with no cut, so a script without skip keeps its argv.
+// One select in the one transcode: no second encode and no segment concat.
+func cutFilter(cuts []Cut) string {
+	if len(cuts) == 0 {
+		return ""
+	}
+	terms := make([]string, len(cuts))
+	for i, c := range cuts {
+		terms[i] = fmt.Sprintf("between(n,%d,%d)", frameOf(c.Start), frameOf(c.End)-1)
+	}
+	return fmt.Sprintf(",select='not(%s)',setpts=N/%d/TB", strings.Join(terms, "+"), FPS)
+}
+
+// frameOf is the frame index at time d, rounded: a cut's ends sit on the grid
+// within a nanosecond.
+func frameOf(d time.Duration) int64 {
+	return int64(math.Round(d.Seconds() * FPS))
 }
 
 // stillInput loops one picture at the output frame rate for its duration.

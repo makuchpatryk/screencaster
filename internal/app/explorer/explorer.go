@@ -17,8 +17,13 @@ import (
 	"screencaster/internal/domain/script"
 )
 
-// MaxSnapshot caps the snapshot text (FR-017).
-const MaxSnapshot = 50000
+// MaxSnapshot caps the snapshot text (FR-017). MaxText caps the visible text
+// the same way; its cut has its own flag, so `truncated` keeps meaning the
+// snapshot (decision 102).
+const (
+	MaxSnapshot = 50000
+	MaxText     = 50000
+)
 
 // interactive lists the roles that get a selector (ARCHITECTURE §8).
 var interactive = map[string]bool{
@@ -34,8 +39,6 @@ type Session interface {
 	Start() error
 	// Abort drops the session and closes Chromium.
 	Abort()
-	// AriaSnapshot returns the body's accessibility tree as indented text.
-	AriaSnapshot() (string, error)
 	// Count returns how many elements match selector.
 	Count(selector string) (int, error)
 	Title() (string, error)
@@ -45,6 +48,7 @@ type Session interface {
 // LaunchOptions configure the fresh context of one call (FR-017).
 type LaunchOptions struct {
 	StorageState *script.StorageState
+	HTTP         *script.HTTPAuth
 }
 
 // Explorer opens a browser per call. Launch is wired in main.
@@ -55,8 +59,13 @@ type Explorer struct {
 // Input is one explore call. URL is an absolute http(s) URL (BR-010).
 type Input struct {
 	StorageState *script.StorageState
+	HTTP         *script.HTTPAuth // basic auth and extra headers (decision 100)
 	URL          string
 	Actions      []script.Step
+	// Text asks for the page's visible text, Screenshot for a downscaled PNG of
+	// the viewport. Both are off by default, so a plain call is unchanged.
+	Text       bool
+	Screenshot bool
 }
 
 // Output describes the page after the actions.
@@ -65,6 +74,13 @@ type Output struct {
 	Title     string
 	Snapshot  string
 	Truncated bool
+	// Text is the visible text when asked for, TextTruncated says it was cut at
+	// MaxText; PNG is the screenshot, ScreenshotOmitted that it was over
+	// MaxShotBytes and left out.
+	Text              string
+	TextTruncated     bool
+	PNG               []byte
+	ScreenshotOmitted bool
 }
 
 // mu runs concurrent calls one at a time (FR-017). It does not look at the
@@ -79,7 +95,7 @@ func (e Explorer) Explore(ctx context.Context, in Input) (Output, error) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	sess, err := e.Launch(ctx, LaunchOptions{StorageState: in.StorageState})
+	sess, err := e.Launch(ctx, LaunchOptions{StorageState: in.StorageState, HTTP: in.HTTP})
 	if err != nil {
 		return Output{}, fmt.Errorf("launch browser: %w", err)
 	}
@@ -100,7 +116,7 @@ func (e Explorer) Explore(ctx context.Context, in Input) (Output, error) {
 		return Output{}, ctx.Err()
 	}
 
-	out, err := capture(sess)
+	out, err := capture(sess, in)
 	if err != nil && runErr == nil {
 		return Output{}, err
 	}
@@ -108,7 +124,7 @@ func (e Explorer) Explore(ctx context.Context, in Input) (Output, error) {
 	return out, runErr
 }
 
-func capture(sess Session) (Output, error) {
+func capture(sess Session, in Input) (Output, error) {
 	raw, err := sess.AriaSnapshot()
 	if err != nil {
 		return Output{}, fmt.Errorf("snapshot: %w", err)
@@ -121,8 +137,25 @@ func capture(sess Session) (Output, error) {
 	if err != nil {
 		return Output{}, fmt.Errorf("title: %w", err)
 	}
-	snap, truncated := truncate(snap)
-	return Output{URL: sess.URL(), Title: title, Snapshot: snap, Truncated: truncated}, nil
+	snap, truncated := executor.Cut(snap, MaxSnapshot)
+	out := Output{URL: sess.URL(), Title: title, Snapshot: snap, Truncated: truncated}
+	if in.Text {
+		text, err := sess.VisibleText()
+		if err != nil {
+			return Output{}, fmt.Errorf("visible text: %w", err)
+		}
+		out.Text, out.TextTruncated = executor.Cut(text, MaxText)
+	}
+	if in.Screenshot {
+		full, err := sess.ViewportPNG()
+		if err != nil {
+			return Output{}, fmt.Errorf("screenshot: %w", err)
+		}
+		if out.PNG, out.ScreenshotOmitted, err = Thumbnail(full); err != nil {
+			return Output{}, fmt.Errorf("screenshot: %w", err)
+		}
+	}
+	return out, nil
 }
 
 // lineRE matches `- role "name" [attr]...`; the name is a double-quoted string.
@@ -163,16 +196,4 @@ func annotate(raw string, count func(selector string) (int, error)) (string, err
 		lines[i] = m[0] + " -> " + sel + line[len(m[0]):]
 	}
 	return strings.Join(lines, "\n"), nil
-}
-
-// truncate cuts s to MaxSnapshot at a line boundary.
-func truncate(s string) (string, bool) {
-	if len(s) <= MaxSnapshot {
-		return s, false
-	}
-	cut := strings.LastIndex(s[:MaxSnapshot], "\n")
-	if cut < 0 {
-		cut = 0
-	}
-	return s[:cut], true
 }

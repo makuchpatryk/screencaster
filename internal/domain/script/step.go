@@ -13,6 +13,10 @@ type Step struct {
 	Action      Action
 	Narration   map[string]string
 	NoSubtitles bool // `subtitles: false` hides this step's cue; narration is still spoken (FR-021)
+	// Skip, with `wait: <ms>`, cuts the wait out of the video: the app still
+	// waits, the frames are dropped (decision 104). The schema allows it on
+	// nothing else.
+	Skip bool
 }
 
 // Action is what a step does. Name is the script key (goto, click, ...);
@@ -35,6 +39,17 @@ type (
 	ScrollInto struct{ Selector string }
 	WaitFor    struct{ Selector string } // until visible
 	Pause      struct{ D time.Duration }
+)
+
+// WaitText waits until Text is in the page's visible text, at most Timeout
+// (decision 101). WaitIdle waits until the viewport has not changed for Quiet,
+// at most Timeout. Both are page waits, not sleeps.
+type (
+	WaitText struct {
+		Text    string
+		Timeout time.Duration
+	}
+	WaitIdle struct{ Quiet, Timeout time.Duration }
 )
 
 // Screenshot captures a PNG (screenshots scripts only). At most one of
@@ -75,6 +90,8 @@ func (ScrollTo) Name() string   { return "scroll" }
 func (ScrollInto) Name() string { return "scroll" }
 func (WaitFor) Name() string    { return "wait" }
 func (Pause) Name() string      { return "wait" }
+func (WaitText) Name() string   { return "wait" }
+func (WaitIdle) Name() string   { return "wait" }
 func (Screenshot) Name() string { return "screenshot" }
 
 func (a Goto) Target() string       { return a.URL }
@@ -87,6 +104,8 @@ func (ScrollTo) Target() string     { return "" }
 func (a ScrollInto) Target() string { return a.Selector }
 func (a WaitFor) Target() string    { return a.Selector }
 func (Pause) Target() string        { return "" }
+func (a WaitText) Target() string   { return a.Text }
+func (WaitIdle) Target() string     { return "" }
 
 // Target is the element shot's selector, else the annotated element's, else "".
 func (a Screenshot) Target() string {
@@ -100,6 +119,13 @@ func (a Screenshot) Target() string {
 type selectorValue struct {
 	Selector string `json:"selector"`
 	Value    string `json:"value"`
+}
+
+// waitValue is the object form of wait: text or idle, and an optional timeout.
+type waitValue struct {
+	Text    string `json:"text"`
+	Idle    *int   `json:"idle"`
+	Timeout *int   `json:"timeout"`
 }
 
 // screenshotValue is the object form of screenshot; `true` is the bare
@@ -125,6 +151,15 @@ func (s *Step) UnmarshalJSON(data []byte) error {
 			if err := json.Unmarshal(raw, &s.Narration); err != nil {
 				return fmt.Errorf("narration: %w", err)
 			}
+			continue
+		}
+		if k == "skip" {
+			// The schema allows only `const: true`.
+			var on bool
+			if err := json.Unmarshal(raw, &on); err != nil {
+				return fmt.Errorf("skip: %w", err)
+			}
+			s.Skip = on
 			continue
 		}
 		if k == "subtitles" {
@@ -190,6 +225,20 @@ func decodeAction(key string, raw json.RawMessage) (Action, error) {
 		if isString {
 			return WaitFor{Selector: str}, nil
 		}
+		if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			var v waitValue
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return nil, err
+			}
+			timeout := time.Duration(DefaultPageWaitMs) * time.Millisecond
+			if v.Timeout != nil {
+				timeout = time.Duration(*v.Timeout) * time.Millisecond
+			}
+			if v.Idle != nil {
+				return WaitIdle{Quiet: time.Duration(*v.Idle) * time.Millisecond, Timeout: timeout}, nil
+			}
+			return WaitText{Text: v.Text, Timeout: timeout}, nil
+		}
 		var ms int
 		err := json.Unmarshal(raw, &ms)
 		return Pause{D: time.Duration(ms) * time.Millisecond}, err
@@ -243,6 +292,10 @@ func (s Step) MarshalJSON() ([]byte, error) {
 		v = a.Selector
 	case Pause:
 		v = a.D.Milliseconds()
+	case WaitText:
+		v = map[string]any{"text": a.Text, "timeout": a.Timeout.Milliseconds()}
+	case WaitIdle:
+		v = map[string]any{"idle": a.Quiet.Milliseconds(), "timeout": a.Timeout.Milliseconds()}
 	case Screenshot:
 		v = true
 		if a != (Screenshot{}) {
@@ -257,6 +310,9 @@ func (s Step) MarshalJSON() ([]byte, error) {
 	}
 	if s.NoSubtitles {
 		m["subtitles"] = false
+	}
+	if s.Skip {
+		m["skip"] = true
 	}
 	return json.Marshal(m)
 }

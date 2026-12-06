@@ -27,6 +27,7 @@ func TestRecordInput_everyFieldCrosses(t *testing.T) {
 		Lang:         "pl",
 		Dir:          "/tmp/v",
 		StorageState: &script.StorageState{Cookies: []script.Cookie{{Name: "s"}}},
+		HTTP:         &script.HTTPAuth{Headers: map[string]string{"X-A": "b"}},
 		StartImage:   "/tmp/intro.png",
 		OnStep:       func(i int) { called = i },
 	}
@@ -35,7 +36,7 @@ func TestRecordInput_everyFieldCrosses(t *testing.T) {
 	got.OnStep = nil
 	want := recorder.Input{
 		Steps: r.Steps, Clips: r.Clips, Lang: "pl", Dir: "/tmp/v",
-		StorageState: r.StorageState, StartImage: "/tmp/intro.png",
+		StorageState: r.StorageState, HTTP: r.HTTP, StartImage: "/tmp/intro.png",
 	}
 	if !reflect.DeepEqual(got, want) || called != 3 {
 		t.Errorf("recordInput() = %+v (OnStep called with %d), want %+v", got, called, want)
@@ -49,13 +50,14 @@ func TestShootInput_everyFieldCrosses(t *testing.T) {
 		Steps:        []script.Step{{Action: script.Screenshot{}}},
 		Dir:          "/tmp/shots",
 		StorageState: &script.StorageState{Cookies: []script.Cookie{{Name: "s"}}},
+		HTTP:         &script.HTTPAuth{Headers: map[string]string{"X-A": "b"}},
 		OnStep:       func(i int) { called = i },
 	}
 	got := shootInput(r)
 	got.OnStep(2)
 	got.OnStep = nil
 	want := shooter.Input{
-		Steps: r.Steps, Dir: "/tmp/shots", StorageState: r.StorageState,
+		Steps: r.Steps, Dir: "/tmp/shots", StorageState: r.StorageState, HTTP: r.HTTP,
 	}
 	if !reflect.DeepEqual(got, want) || called != 2 {
 		t.Errorf("shootInput() = %+v (OnStep called with %d), want %+v", got, called, want)
@@ -66,6 +68,8 @@ func TestShootInput_everyFieldCrosses(t *testing.T) {
 func TestAssembleInput_everyFieldCrosses(t *testing.T) {
 	got := assembleInput(renderer.AssembleRequest{
 		Video:   "/tmp/rec.webm",
+		Cuts:    []renderer.Cut{{Start: time.Second, End: 3 * time.Second}},
+		NoAudio: true,
 		Clips:   []renderer.Clip{{Path: "/tmp/1.wav", Offset: 2 * time.Second}},
 		Intro:   &renderer.Still{Path: "/tmp/intro.png", Duration: 3 * time.Second},
 		Outro:   &renderer.Still{Path: "/tmp/outro.png", Duration: 4 * time.Second},
@@ -76,6 +80,8 @@ func TestAssembleInput_everyFieldCrosses(t *testing.T) {
 	})
 	want := assembler.Input{
 		Webm:    "/tmp/rec.webm",
+		Cuts:    []assembler.Cut{{Start: time.Second, End: 3 * time.Second}},
+		NoAudio: true,
 		Clips:   []assembler.Clip{{Path: "/tmp/1.wav", Offset: 2 * time.Second}},
 		Intro:   &assembler.Still{Path: "/tmp/intro.png", Duration: 3 * time.Second},
 		Outro:   &assembler.Still{Path: "/tmp/outro.png", Duration: 4 * time.Second},
@@ -126,5 +132,30 @@ func TestAssemblerPort_noMarkerIsRendererErrNoMarker(t *testing.T) {
 	_, err := p.Assemble(context.Background(), renderer.AssembleRequest{Video: "rec.webm", Out: "out.mp4"})
 	if !errors.Is(err, renderer.ErrNoMarker) {
 		t.Errorf("err = %v, want renderer.ErrNoMarker", err)
+	}
+}
+
+// The recorder's output reaches the renderer's recording field for field,
+// cuts included (decision 104).
+func TestRecording_everyFieldCrosses(t *testing.T) {
+	got := recording(recorder.Output{
+		WebmPath: "/tmp/v.webm",
+		Offsets:  []time.Duration{time.Second},
+		Cuts:     []recorder.Cut{{Start: time.Second, End: 2 * time.Second}, {Start: 5 * time.Second, End: 6 * time.Second}},
+	})
+	want := renderer.Recording{
+		Video:   "/tmp/v.webm",
+		Offsets: []time.Duration{time.Second},
+		Cuts:    []renderer.Cut{{Start: time.Second, End: 2 * time.Second}, {Start: 5 * time.Second, End: 6 * time.Second}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("recording() = %+v, want %+v", got, want)
+	}
+}
+
+// One frame rate for the recorder's grid and the assembler's filter.
+func TestFrameRate_recorderAndAssemblerAgree(t *testing.T) {
+	if recorder.FrameRate != assembler.FPS {
+		t.Errorf("recorder.FrameRate = %d, assembler.FPS = %d", recorder.FrameRate, assembler.FPS)
 	}
 }

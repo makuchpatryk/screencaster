@@ -1,6 +1,6 @@
 # screencaster — Architecture
 
-**Version:** 0.6 | **Date:** 2026-12-05 | **Based on:** [PRD v1.6](PRD.md) | **Code rules:** [CODE_QUALITY.md](CODE_QUALITY.md) | **Status:** Draft
+**Version:** 0.11 | **Date:** 2026-12-06 | **Based on:** [PRD v1.6](PRD.md) | **Code rules:** [CODE_QUALITY.md](CODE_QUALITY.md) | **Status:** Draft
 
 This document holds the structural rules: how the code is divided, what may depend on what, and the invariants the render pipeline keeps. *What* the product does is in the PRD; constants, formats and measurements live in the code and its tests. Requirement IDs (BR-, FR-, NFR-, BP-) link back to the PRD.
 
@@ -63,21 +63,22 @@ internal/
     card/                  built-in start/end card page                       FR-009
     subtitle/              ASS document + language tag                       FR-021
     executor/              step execution (two modes)                         FR-005, FR-006
-    recorder/              one language: steps -> video + offsets             FR-004, FR-007
+    recorder/              one language: steps -> video + offsets, the skip timeline (timeline.go)  FR-004, FR-007
     shooter/               one screenshots run: steps -> PNGs                 FR-020
   app/                     use cases; reach tools only through ports
     renderer/              Prepare (plan.go), Render (render.go), publish (publish.go)  FR-008, FR-010, FR-020
-    explorer/              explore_page logic                                 FR-017
+    explorer/              explore_page logic, the screenshot thumbnail       FR-017
     reach/                 check_url logic, Prober port                       FR-022
+    derive/                mp4_to_gif and contact_sheet: rules, flow, Encoder and Locker ports  FR-027, FR-028
     jobs/                  Job, statuses, the single worker, Store port       FR-014, FR-015
     setup/                 `screencaster setup`: check and install the native tools (pins.go, setup.go)  Decision 77
     wire/                  composition root: TTS factory, NewDeps, Setup, port -> adapter mapping
   adapters/                one external tool or protocol each
     browser/               playwright-go: launch (sandboxed), context, screenshots, overlay.js, install (install.go)  FR-004, FR-020
-    assembler/             ffmpeg: mix, cards, transcode, mux, tags, subs    FR-009, FR-021
+    assembler/             ffmpeg: mix, cards, transcode, mux, tags, subs; derive.go: GIF, contact sheet, duration  FR-009, FR-021, FR-027, FR-028
     tts/                   Engine contract; piper/ (the only Piper code), wav/ (clip length)  FR-003
     sqlite/                jobs table, stored JSON, startup clean-up          FR-014, FR-015
-    mcpserver/             MCP tools and prompt                               FR-012, 013, 017, 018, 019, 020, 022, 023
+    mcpserver/             MCP tools and prompt                               FR-012, 013, 017, 018, 019, 020, 022, 023, 025, 026, 027, 028
     lock/                  flock-based render lock                            §6.3
     osfs/                  the real file system behind renderer.Files and setup.Files
     download/              HTTP fetch with sha256 check, tar.gz/zip extract (setup only)  Decision 77, 82
@@ -96,7 +97,7 @@ The JSON Schema sits next to the code that embeds it (`internal/domain/script`),
 **Dependency rules**
 
 - `domain` imports nothing from `app`, `adapters` or `cmd`, and no tool library (`os/exec`, playwright-go, SQLite, MCP SDK).
-- `app` reaches tools only through ports it declares (`Synthesizer`, `Recorder`, `Shooter`, `Assembler`, `Cards`, `Files` in `renderer`; `Store` in `jobs`; `Fetcher`, `Browser`, `Packages`, `Files`, `Host`, `Sandbox` in `setup`). `app/wire` is the one exception: the composition root that maps the ports onto the adapters.
+- `app` reaches tools only through ports it declares (`Synthesizer`, `Recorder`, `Shooter`, `Assembler`, `Cards`, `Files` in `renderer`; `Store` in `jobs`; `Fetcher`, `Browser`, `Packages`, `Files`, `Host`, `Sandbox` in `setup`; `Encoder`, `Locker` in `derive`). `app/wire` is the one exception: the composition root that maps the ports onto the adapters.
 - Only `adapters/tts/piper`, `adapters/assembler`, `adapters/browser`, `adapters/apt` and `adapters/apparmor` start subprocesses (`adapters/host` imports `os/exec` for `LookPath` only); only `adapters/browser` calls playwright-go, for launching with its sandbox on and for `InstallDeps` (no `playwright.Install`: Decision 82); only `adapters/download` (reached only by `setup`) and `adapters/reach` (`check_url`, Decision 94) make HTTP calls, and `depguard` allows `net/http` in no other package apart from `adapters/browser` (`http.DetectContentType`, no request) and the e2e fixture; only `adapters/sqlite` opens SQLite; only `adapters/mcpserver` and `cmd/screencaster-mcp` use the MCP SDK. `cmd/screencaster` imports neither the MCP server nor the job store. `.golangci.yml`'s `exec-only-in-wrappers` lists `adapters/apparmor` alongside the others.
 - Both mains get the pipeline from `wire.TTS` and `wire.NewDeps`; neither builds a tool itself. `cmd/screencaster` gets the `setup` ports from `wire.Setup`.
 - The renderer's port types (`RecordRequest`, `ShootRequest`, `AssembleRequest`, ...) repeat the wrappers' input shapes on purpose, and `wire` maps them field by field. That is duplication in letter, accepted so `renderer` names no tool package. Unit tests use fakes; only e2e uses the real tools.
@@ -173,6 +174,10 @@ t0 (end of the sync marker) ─────────────────�
 - Drift target ±100 ms (FR-007), checked by the e2e test with the same bound, on the marker flash. The picture shows an action's effect 11–134 ms after the step starts, so `narrationLag` (70 ms, one value for every action, Decision 80) shifts the narration. With it, 5 local renders gave −13 to 80 ms (§17.1).
 - A subtitle cue's start and end reuse the exact clip offset and duration the `adelay` mix already placed (plus the intro's length, same as the mix's `lead`), so there is no second timing source to drift from the audio (FR-021).
 
+**Skip (Decision 104).** A `wait: <ms>` step with `skip: true` really waits (the script clock and the explicit-wait cap are unchanged) but its frames leave the video. The recorder owns the arithmetic (`domain/recorder/timeline.go`): a skip's start and end, measured on the recording clock from t0, are quantised up to the 30 fps grid into a `Cut`; every later clip offset (so every subtitle cue, which reads the same offsets) is the recording time less the cuts before it, a time inside a cut maps to where the cut begins, and `Output.Cuts` carries the list. The tail wait after the last step stays on the recording clock (it compares with `now − t0`), since the recording is what runs. The assembler drops the cut frames in its one transcode with `fps=30,select='not(between(n,a,b)+…)',setpts=N/30/TB`, so the output stays constant frame rate and only the recording is cut: the intro, the outro and the sync-marker cut are untouched, and a script without skip keeps its argv. A cut is exact to one frame (about 33 ms) at each end and never accumulates, because the offsets and the frames use the same quantised values. The clip before a skip, placed `narrationLag` late, ends 70 ms after the cut, exactly where the next clip starts (its offset also carries the lag): the two abut and never overlap. A skip makes render time exceed video time (NFR-001 does not hold for such a script).
+
+**Silent video (Decision 103).** With `audio: false` the renderer skips voice resolution, the narration-coverage rule, TTS and subtitles, and the assembler gets `NoAudio`: no `anullsrc`, no audio map, `-an`. Every language still gets its own MP4 (BR-002), and the recorder sees no clips, so no step waits for narration. Audio on with no narrated step keeps the silent AAC stream it always had.
+
 **Sync marker (Decision 69):** the video starts a variable time after page creation (bimodal, §17.1), so no constant aligns it. The recorded page therefore opens on a full-viewport magenta (`#FF00FF`) div over the start picture. The recorder holds it for `MarkerHold` (2 s, longer than the latest video start seen, 1.5 s), removes it, waits for two animation frames and takes t0. The assembler reads the first 4 s of the WebM as one averaged RGB pixel per frame, finds the first non-marker frame after a marker frame and cuts the recording there, so video time 0 is the recorder's t0. A recording without the marker fails with the `SyncMarker` failure; there is no fallback. The cut time is logged on every render (`sync marker ends at …`): a value near 2 s warns of a late video start. The marker costs about 2 s per language.
 
 **Start page:** a new page is white until the first `goto` paints, which would flash white after the start card. The recorded page therefore shows the intro picture on the card background first (`recorder.Input.StartImage`), so the card carries on until the site appears; with no intro it is the plain card colour. The sync marker covers it until t0, so the picture is on screen from time 0 of the cut video.
@@ -189,9 +194,10 @@ t0 (end of the sync marker) ─────────────────�
 
 | Goroutine | Role |
 |-----------|------|
-| MCP server loop | Serves stdio. `render_video` and `take_screenshots` validate, insert a job and wake the worker. `get_render_status` reads SQLite. `get_script_schema` returns the embedded schema text (decision 96). |
-| Queue worker (exactly one) | Takes the oldest `queued` job, acquires the render lock (§6.3), sets `running`, calls `renderer.Render`, stores the result (BR-008, FR-014). |
+| MCP server loop | Serves stdio; the SDK runs each call on its own goroutine, so a blocked `wait_for_render` never holds up `cancel_render`. `render_video` and `take_screenshots` validate, insert a job and wake the worker. `get_render_status` reads SQLite. `wait_for_render` re-reads the job row every 250 ms until it ends or its timeout passes (decision 99). `cancel_render` removes a queued job or cancels the running job's context through `Worker.Cancel`. `get_script_schema` returns the embedded schema text (decision 96). |
+| Queue worker (exactly one) | Takes the oldest `queued` job, acquires the render lock (§6.3), sets `running`, calls `renderer.Render`, stores the result (BR-008, FR-014). Each job runs under its own context, registered before the lock wait, so `Worker.Cancel` can end a lock wait or a render; only the worker writes a running job's terminal status, so a render that finished before the cancel stays `succeeded` (decision 97). |
 | `explore_page` handlers | Run on the request goroutine, serialized by a mutex. They do not wait for the worker. |
+| `mp4_to_gif`, `contact_sheet` handlers | Run on the request goroutine, outside the queue: one ffmpeg each, under the render lock taken without waiting (§6.3), bounded by 5 minutes. |
 
 Inside one render, `synthesizeAll` runs each narration clip in a short-lived goroutine and joins them before it returns; with `ttsWorkers = 1` (Decision 71) one runs at a time. It is the only fan-out in a render and no exception to "exactly one worker" for the queue.
 
@@ -205,6 +211,7 @@ The CLI bypasses the queue (BP-003), so a lock file keeps a CLI render and an MC
 - **CLI:** one non-blocking attempt; if held, print `another render is running` and exit 1.
 - **Worker:** blocking acquire before the job becomes `running`; a waiting job stays `queued`.
 - `explore_page` does not take the lock.
+- `mp4_to_gif` and `contact_sheet` take it like the CLI does: one non-blocking attempt, `another render is running` when it is held, so a tool call never waits for a render and no two ffmpeg runs of this server overlap (decision 107).
 - MCP startup tries the lock without waiting before it clears `tmp/` (§11); if a CLI render holds it, the next start cleans up.
 
 ### 6.4 Shutdown
@@ -221,6 +228,7 @@ One implementation of FR-005 semantics, two modes:
 | Records step offsets | yes | no |
 | Timeout per action | 30 s | 30 s |
 | Explicit `wait: <ms>` | its own value, at most 300000 ms; all of a script at most 900000 ms (decision 92) | the same |
+| `wait: { text }`, `wait: { idle }` | its own `timeout` (default 30 s, at most 300 s), polled every 100 ms (text) or 200 ms (a viewport screenshot compared byte for byte, `quiet` in `executor/idle.go`); counts toward the 900000 ms cap at its timeout; the loops run on `Executor`'s injectable clock (decision 101) | the same |
 
 Same selectors, same absolute `goto` URLs passed through unchanged (BR-010, Decision 78), same error shape. That is the guarantee behind FR-017 AC3: a selector returned by `explore_page` works in a render.
 
@@ -230,9 +238,9 @@ Same selectors, same absolute `goto` URLs passed through unchanged (BR-010, Deci
 
 ## 8. `explore_page` design
 
-- Runs in a fresh, non-recorded context with the caller's `storageState`. The `url` is absolute, and so is any `goto` in `actions` (Decisions 59, 78).
+- Runs in a fresh, non-recorded context with the caller's `storageState`, `httpCredentials` and `extraHTTPHeaders` (checked together by `script.ParseAuth`, the script's own rules). The `url` is absolute, and so is any `goto` in `actions` (Decisions 59, 78).
 - Replays `actions` through the executor in `explore` mode, then captures the page as an ARIA snapshot (Decision 47). Each named interactive line gets a ready-to-use selector, checked for uniqueness against the live page.
-- Output is capped (`truncated: true`).
+- Output is capped (`truncated: true`). With `text: true` it also holds the page's visible text (`text`, capped, `textTruncated`), and with `screenshot: true` a second content item, an `image/png` cut to 960 px wide by `explorer.Thumbnail` (left out above 1 MiB, `screenshotOmitted`); a call with neither is unchanged (decision 102).
 - On an action failure the tool returns `{step, action, target, message}` plus the snapshot at that moment (FR-017). The initial navigation is step 0.
 
 ## 9. Error model
@@ -266,6 +274,7 @@ SQLite (`modernc.org/sqlite`), file `<work>/.screencaster/jobs.db`; schema in PR
 - WAL mode with a busy timeout. The worker is woken by a buffered channel on insert, no polling. Recovery runs first at start (FR-015).
 - **Script snapshot.** `render_video` and `take_screenshots` read the YAML once, validates those bytes and stores them in `jobs.script`; the worker renders the stored bytes, so editing the file while a job waits changes nothing. `ScriptPath` still anchors the demo folder. Only the YAML is snapshotted: card images are read again at run time. A `jobs.db` from before the column gets it on open (`ALTER TABLE`); its rows keep `NULL`, and a job with no snapshot fails with `job has no script snapshot` (none can be queued: recovery has already failed them). Once a job reaches a terminal status (`Finish`: succeeded/failed, or `Recover`'s interrupted-at-restart failure), `script` is set to `NULL`: the snapshot held raw YAML, which may include cookie values typed into the script, and the row itself stays (BR-007) — only that one column is blanked (Decision 85, security audit M4).
 - **Stored JSON.** `outputs_json` and `error_json` keep their field names; `adapters/sqlite` maps the untagged domain types (`renderer.Output`, `failure.Failure`) onto private records, and golden tests pin the bytes. `get_render_status` has its own output types in `adapters/mcpserver`, also pinned by a golden test. **Paths.** The store keeps the absolute output paths the worker produced; `get_render_status` shows them relative to the working directory (`relativeOutput`, `/`-separated), and a path outside it unchanged (Decision 93). Nothing else reads the converted form: the worker, logs and CLI use the absolute one.
+- **Audio column.** `jobs.audio` (`BOOLEAN DEFAULT 1`, PRD §13) stores the resolved on/off, like subtitles but defaulting to on: a job from before the column was narrated. `adapters/sqlite` adds the three late columns (`script`, `subtitles`, `audio`) with one helper, `addColumn`.
 - **Subtitles column.** `jobs.subtitles` (`BOOLEAN`, PRD §13) stores the resolved on/off, the same precedent as `languages`: not the raw override. A `jobs.db` from before FR-021 gets the column on open (`ALTER TABLE ... DEFAULT 0`); its existing rows read `false`, correct since they predate the feature.
 
 ```mermaid
@@ -276,9 +285,14 @@ stateDiagram-v2
     running --> failed: step/tts/assembly error
     queued --> failed: server restart (interrupted)
     running --> failed: server restart (interrupted)
+    queued --> cancelled: cancel_render
+    running --> cancelled: cancel_render
     succeeded --> [*]
     failed --> [*]
+    cancelled --> [*]
 ```
+
+`Start` changes only a `queued` row and `Finish` only a `running` one (a job cancelled while the worker held it is `jobs.ErrNotQueued`, skipped). A cancelled job has no outputs and no error, and its script snapshot is cleared like any terminal job. `jobs.status`'s CHECK names `cancelled`; a `jobs.db` from before it is rebuilt by `Open` in one transaction (decision 99).
 
 ## 11. File layout
 
@@ -299,6 +313,7 @@ stateDiagram-v2
     ├── jobs.db                MCP only
     ├── render.lock
     └── tmp/<runId>/<lang>/    clips, video, cards, out.mp4
+    └── tmp/derive/           a GIF or a contact sheet being made, renamed next to its MP4 when done
 ```
 
 - Every path in a demo resolves against the demo file's folder and must stay inside the working directory (Decision 62).
@@ -339,7 +354,7 @@ CI runs lint, vet, `govulncheck` and `go test -race` (one `check` job), an image
 
 Local single-user tool (PRD §14), so the model is minimal:
 
-- An inline `storageState` holds live session cookies: keep such a demo out of git. At rest in `jobs.db`, the snapshot (which may carry that same `storageState`) is cleared once the job reaches a terminal status (§10, Decision 85); while a job is queued or running it is still readable in plain text, so `.screencaster/` is permission-protected instead (below).
+- An inline `storageState` holds live session cookies, and `httpCredentials` and `extraHTTPHeaders` hold a password and tokens: keep such a demo out of git. `httpCredentials` go only to their `origin`, when it asks; `extraHTTPHeaders` go to every request of the page, third parties included (Playwright's behaviour, accepted, decision 100), so `cookie` and hop-by-hop names are refused and cookies belong in the domain-scoped `storageState`. No message built from these fields names a value: the schema has no pattern or enum on them, the character rules are in `script` (`authErrors`), and a YAML error keeps only its first line. At rest in `jobs.db`, the snapshot (which may carry that same `storageState`) is cleared once the job reaches a terminal status (§10, Decision 85); while a job is queued or running it is still readable in plain text, so `.screencaster/` is permission-protected instead (below).
 - No outbound network from a render except Chromium to the demo's absolute `goto` URLs (NFR-003). The one other HTTP request outside `setup` is `check_url`, a tool call (never part of a render) that `adapters/reach` makes to the host, loopback or a private address only: scheme http(s), an allow-listed host name or an allowed IP, checked again for every redirect hop (at most 3) and for every address a name resolves to (resolved once, then dialled, so a rebinding name cannot change the target), no proxy, no cookies, no body read, `finalUrl` without its query (Decision 94, `domain/netpolicy`). What it leaves open: it can probe ports on private networks (only a status or a connection error comes back), and `explore_page` and a render's Chromium can still reach link-local addresses (a follow-up for the security audit). `screencaster setup` is the one command that downloads, and only from pinned sources, every byte sha256-checked before it is extracted or installed: `github.com` (Piper release), `huggingface.co` (voices at a fixed revision), `nodejs.org` (Node.js), `registry.npmjs.org` (playwright-core) and the Playwright CDN (Chromium, its headless shell, Playwright's ffmpeg) — `setup` fetches and verifies all of these itself (Decision 82, security audit H2: no `playwright.Install`, which ran unverified bytes as root) — plus the distro's apt mirrors for system ffmpeg and Chromium's `install-deps`. It runs as root and writes the install dir, `/etc/apparmor.d/screencaster-chromium` when the kernel needs it, and, through apt, the system.
 - Scripts are data. YAML parses into typed structs, the schema rejects unknown fields, and selectors go only to Playwright. Paths in scripts and tool input are not trusted: they are checked against the working directory (Decision 58) — including through a symlink (Decision 84, security audit M2/M3): the MCP script path, `outputDir`, card images and the screenshots folder all resolve the deepest existing path component with `EvalSymlinks` before the containment check, so a link that resolves outside the working directory is refused before any write, while an in-tree link (common for repos that link assets into place) still works. Archive extraction during `setup` (tar and zip) resolves each entry's parent the same way before writing, so a symlinked parent cannot redirect a write outside the extraction root.
 - Chromium's own sandbox is on by default and fails closed if it cannot start (§12, Decision 83, security audit M1): no code path retries without it.
@@ -410,6 +425,17 @@ Numbering continues the PRD Decisions Log (last: 43). 44–55, 58–60, 62–64,
 | 94 | `get_options.hostAddress` comes from `adapters/host.HostAddress(ctx, Env)` with injected file check, lookup and route reader, run once in `cmd/screencaster-mcp` and passed as `Deps.HostAddress`; `DefaultGateway` parses the `/proc/net/route` default row (hex gateway, little-endian). `check_url` is `app/reach.Checker` over a `Prober` port; the pure policy is `domain/netpolicy` (`AllowAddr`, `AllowURL`); the only net-facing code is `adapters/reach` (Go `http.Client`, 5 s, no proxy, a `DialContext` that checks every resolved address and dials only those, `CheckRedirect` through the policy), wired by `wire.Reach`. `depguard` limits `net/http` to `adapters/download`, `adapters/reach` (and `adapters/browser` for `DetectContentType`, `tests/e2e`). Amends 79: the wrapper still passes no `--add-host`; the gateway lookup in Go is adopted for `hostAddress` only | A wrapper-set `SCREENCASTER_HOST_ADDRESS`; `check_url` through Chromium; any name that resolves to a private address; no `check_url` | One answer for every MCP client, a check with fast, reliable status and dial-time IP control, and no DNS for LLM-chosen names. The cost is a named NFR-003 exception and a residual port-probing surface on private ranges. |
 | 95 | The guided creation keeps its storyboard in `.screencaster/<name>/specs/<name>.md`. `create_plan` (`adapters/mcpserver/plan.go`, template embedded as `spec_template.md`) writes the empty template: name check `script.ValidName` (`script.NamePattern`, a test holds it equal to the schema's `name.pattern`), `renderer.IsReservedTask`, `renderer.PathInside` (symlinks resolved, the check `ScriptPath` now delegates to), refusal of any existing task folder, `MkdirAll` `0700`, `CreateExcl`, a partial file removed on error. The server never parses the file; the `Status: draft` to `approved` gate is a sentence of the `create_demo` prompt, marker-tested. `render_video`, `take_screenshots`, `existingDemos` and `demos/*.yaml` are untouched. Amends 89 | A gate in `render_video` (couples render to a Markdown file, breaks existing task folders); the storyboard as structured tool input (second schema); an approve tool; a separate `app` package for the plan | The plan outlives the session and the developer can edit it, at the price of a model that ignores the prompt still being able to render a draft. `mcpserver` gains one small file write, next to `create_demo`, instead of a package of its own. |
 | 96 | `get_script_schema` (`adapters/mcpserver/server.go`, a plain handler with no input and `any` output, so no output schema) returns `script.SchemaJSON()` as one text content; it is the only place the schema is offered. `renderDescription` and `screenshotsDescription` keep rules and the example and point to it; `exploreSchema` is a static literal with loose `actions` (array of objects) and `storageState` (object). `explorePage` validates `actions` with `script.ParseSteps` and `storageState` with `script.ParseStorageState`, which wraps the value in a placeholder script and runs `script.Parse`, so the schema's cookie and origin rules apply without a copy in `mcpserver`. Amends 30; overrides the schema-only-tool exclusion of PRD §10.3 and the rejected alternative of 23 (the tool validates nothing) | `get_script_example(type)` as a second tool; the `$defs` copy kept in `explore_page`; the schema kept in `render_video` | One copy of the schema, drift guarded by a byte-equality test and by `ParseSteps` over the example's steps. The cost is one extra call before writing YAML (the `create_demo` prompt makes it) and a validation error, not an input schema, teaching `explore_page` its shape. |
+| 97 | `cancel_render` cancels a queued job at once and a running one through its context; only the worker writes a running job's `cancelled`; publishing is not cancellable, so a cancel there ends as `succeeded`. New terminal status `cancelled`, no outputs, no error. | A `failed` + message; a rollback in publish; the handler writing the status | User choice. The abort path (§4 rule 4) already ends every phase before publish on `ctx`; publish is a few ms and cannot restore overwritten screenshots. |
+| 98 | `wait_for_render` blocks until the job ends or `timeoutMs` (default 30000, max 300000) passes, then returns the current status, no error; no MCP notification. | A notification; an error at the timeout | User choice. A blocking call works with any client. |
+| 99 | `Open` rebuilds a `jobs` table whose status CHECK lacks `cancelled` (copy, drop, rename, re-index, one transaction); `wait_for_render` polls the row at 250 ms. | Drop the CHECK (same rebuild); a waiter registry in the worker | The only waiter is one tool call; a poll of one indexed row is cheap. |
+| 100 | `httpCredentials` (origin required) and `extraHTTPHeaders` are inline script fields and `explore_page` inputs, mapped to Playwright's context options in `adapters/browser` (`contextAuth`); value-free validation messages; a YAML error keeps its first line. | An optional origin; a route filter for headers; environment references | User choice. One `HTTP *script.HTTPAuth` field per layer, like `StorageState`. |
+| 101 | `wait: { text }` and `wait: { idle }` are page waits run by `domain/executor` (`waitText`, `waitIdle`, the pure `quiet` rule) through three new `Page` methods, `VisibleText`, `ViewportPNG` and `AriaSnapshot` (moved up from the explorer); they count toward the explicit-wait cap at their timeout. | `GetByText`; a tolerance diff; the loops in `adapters/browser` | The one executor serves render and explore, and the loops are testable with a fake page and clock. |
+| 102 | `explore_page` `text` and `screenshot` flags; the thumbnail is a stdlib box filter (`explorer.Thumbnail`); the handler builds the result by hand when an image comes back, because the SDK only writes the JSON text when `Content` is empty. | `x/image/draw`; device scale factor | No new dependency; flags-off output is pinned by a golden test. |
+| 103 | `audio: false` (script key, `--audio`, `render_video`'s `audio`, stored resolved on the job, default on) renders a silent video: `-an`, no TTS, no voice or coverage check, no subtitles. A script without the key keeps its argv. | Silence when nothing is narrated; `languages: []`; CLI only | User choice. The same override pattern as subtitles, with a default of on for old rows. |
+| 104 | `skip: true` on `wait: <ms>`: the recorder's `timeline` quantises the cut to the 30 fps grid and maps later offsets; the assembler drops the frames with one `select` and `setpts` in the existing transcode. No `speed`, no `skipIdle`. | A second pass; `trim` + `concat`; mapping in the assembler | One source of the arithmetic, one encode, constant frame rate kept. |
+| 105 | `mp4_to_gif` is a tool on a finished MP4 (one ffmpeg run, palettegen and paletteuse in one graph), with a fail-fast `maxSizeMB`, an optional segment and a never-overwritten `<name>.gif`. | A script key; auto-retry; WebP/APNG | User choice. Covers MP4s rendered earlier too. |
+| 106 | `contact_sheet`: at most 12 frames, `fps=10/<tenths>` so the interval is exact, a missing `every` widens to `max(5 s, duration/12)`. | `preview_render`; always refuse over the cap | Cheap image tokens; defaults that work for any length. |
+| 107 | Both run in the call under a fail-fast render lock, encode into `tmp/derive/` and publish with `renderer.PublishFile`; one package `app/derive`; `get_options.derivatives` reads its constants. | A job kind; a waiting lock | Seconds of work; a kill leaves nothing beside the video, and `RemoveStaleTemp` clears `tmp/` at the next start. |
 
 ## 17. Open items for spikes
 

@@ -53,6 +53,9 @@ func (f *fakeSession) ScrollIntoView(sel string) error           { return f.act(
 func (f *fakeSession) ScrollTo(int) error                        { return f.act("scrollTo") }
 func (f *fakeSession) WaitVisible(sel string) error              { return f.act("wait " + sel) }
 func (f *fakeSession) MoveTo(string, int) error                  { return nil }
+func (f *fakeSession) VisibleText() (string, error)              { return "", nil }
+func (f *fakeSession) ViewportPNG() ([]byte, error)              { return nil, nil }
+func (f *fakeSession) AriaSnapshot() (string, error)             { return "", nil }
 func (f *fakeSession) Fill(sel, _ string, _ time.Duration) error { return f.act("fill " + sel) }
 
 func newShooter(sess *fakeSession, got *LaunchOptions) Shooter {
@@ -97,6 +100,18 @@ func TestShoot_launchesWithoutVideoWithTheScriptsTarget(t *testing.T) {
 	}
 	if got.StorageState != state {
 		t.Errorf("launch options = %+v, want the storage state", got)
+	}
+}
+
+func TestShoot_httpAuthReachesTheLaunch(t *testing.T) { // decision 100
+	auth := &script.HTTPAuth{Credentials: &script.HTTPCredentials{Username: "u", Password: "p", Origin: "http://h"}}
+	var got LaunchOptions
+	if _, err := newShooter(&fakeSession{}, &got).Shoot(context.Background(),
+		Input{Steps: []script.Step{shot("")}, Dir: "/out", HTTP: auth}); err != nil {
+		t.Fatal(err)
+	}
+	if got.HTTP != auth {
+		t.Errorf("launch options = %+v, want the auth", got)
 	}
 }
 

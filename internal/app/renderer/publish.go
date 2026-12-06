@@ -49,6 +49,17 @@ func publish(files Files, outputDir, name string, ts time.Time, outs []Output) (
 	return published, nil
 }
 
+// PublishFile moves one finished file to dst, which must not exist (BR-006):
+// the publish rule of a render, for the tools that make a file of their own
+// (mp4_to_gif, contact_sheet). A move across file systems goes through
+// <dst>.part, so dst never exists half-written.
+func PublishFile(files Files, src, dst string) error {
+	if _, err := files.Lstat(dst); err == nil {
+		return fmt.Errorf("output already exists: %s", dst)
+	}
+	return move(files, src, dst)
+}
+
 // shotFile matches the names domain/shooter.ShotName gives a PNG: two digits,
 // or three past 99 shots. Only such files in the screenshots folder belong to
 // the tool.

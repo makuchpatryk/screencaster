@@ -46,6 +46,7 @@ type Launcher struct{ DriverDir string }
 // Options configure one session. Zero values mean off.
 type Options struct {
 	StorageState *script.StorageState // nil: fresh, logged-out session
+	HTTP         *script.HTTPAuth     // nil: no basic auth, no extra headers (decision 100)
 	VideoDir     string               // record a video of the page into this directory
 	StartImage   string               // PNG or JPEG the recorded page shows until the first goto paints
 	Marker       bool                 // cover the recorded start page with the sync marker until HideMarker
@@ -172,6 +173,7 @@ func (s *Session) open(o Options) error {
 			return err
 		}
 	}
+	opts.HttpCredentials, opts.ExtraHttpHeaders = contextAuth(o.HTTP)
 	if o.VideoDir != "" {
 		opts.RecordVideo = &playwright.RecordVideo{Dir: playwright.String(o.VideoDir), Size: size}
 	}
@@ -191,6 +193,27 @@ func (s *Session) open(o Options) error {
 		}
 	}
 	return nil
+}
+
+// contextAuth maps the script's basic auth and headers to Playwright's context
+// options; nil gives nil, nil, so a script without them gets the context it
+// always got. The origin scopes the password to one host (decision 100).
+func contextAuth(a *script.HTTPAuth) (*playwright.HttpCredentials, map[string]string) {
+	if a == nil {
+		return nil, nil
+	}
+	var creds *playwright.HttpCredentials
+	if c := a.Credentials; c != nil {
+		creds = &playwright.HttpCredentials{Username: c.Username, Password: c.Password, Origin: playwright.String(c.Origin)}
+	}
+	var headers map[string]string
+	if len(a.Headers) > 0 {
+		headers = make(map[string]string, len(a.Headers))
+		for k, v := range a.Headers {
+			headers[k] = v
+		}
+	}
+	return creds, headers
 }
 
 // playwrightState converts the script's storage state. Both types carry
@@ -433,6 +456,35 @@ func (s *Session) MoveTo(selector string, steps int) error {
 		return fmt.Errorf("element %q has no bounding box", selector)
 	}
 	return s.page.Mouse().Move(box.X+box.Width/2, box.Y+box.Height/2, playwright.MouseMoveOptions{Steps: playwright.Int(steps)})
+}
+
+// visibleTextJS is the one source of the page's visible text: what a reader
+// sees, hidden elements left out. wait {text} and explore_page share it.
+const visibleTextJS = `() => document.body ? document.body.innerText : ""`
+
+// VisibleText returns the text the page shows (decision 101). A canvas has none.
+func (s *Session) VisibleText() (string, error) {
+	v, err := s.page.Evaluate(visibleTextJS)
+	if err != nil {
+		return "", err
+	}
+	text, _ := v.(string)
+	return text, nil
+}
+
+// viewportShotOptions is the probe of wait {idle}: the viewport only, caret
+// hidden so a blinking one cannot keep the page busy. Animations are left
+// running: the page is being recorded, and stopping them would change the video.
+func viewportShotOptions() playwright.PageScreenshotOptions {
+	return playwright.PageScreenshotOptions{
+		Type:  playwright.ScreenshotTypePng,
+		Caret: playwright.ScreenshotCaretHide,
+	}
+}
+
+// ViewportPNG returns the viewport as a PNG.
+func (s *Session) ViewportPNG() ([]byte, error) {
+	return s.page.Screenshot(viewportShotOptions())
 }
 
 // AriaSnapshot returns the accessibility tree of the page body as indented

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,55 @@ func TestBuildArgs_golden(t *testing.T) { // FR-009
 				fields("-map [v] -map [a] "+enc),
 				[]string{"-map", "3:s", "-c:s", "mov_text", "-metadata:s:s:0", "language=pol", "-disposition:s:0", "default"},
 				fields("-movflags +faststart out.mp4")),
+		},
+		{
+			name: "one cut: select after fps, setpts renumbers, offsets untouched", // decision 104
+			in: Input{
+				Webm:  "rec.webm",
+				Clips: []Clip{{"c1.wav", 4070 * time.Millisecond}},
+				Cuts:  []Cut{{4 * time.Second, 24 * time.Second}},
+				Out:   "out.mp4",
+			},
+			want: slices.Concat(fields(head+" -i c1.wav -filter_complex"),
+				[]string{"[0:v]fps=30,select='not(between(n,120,719))',setpts=N/30/TB,scale=1920:1080,format=yuv420p[v]" +
+					";[1:a]adelay=4070:all=1[a1];[a1]amix=inputs=1:normalize=0:dropout_transition=0[a]"},
+				fields("-map [v] -map [a] "+enc+" -movflags +faststart out.mp4")),
+		},
+		{
+			name: "two cuts with an intro: only the recording is cut",
+			in: Input{
+				Webm:  "rec.webm",
+				Intro: &Still{"intro.png", 3 * time.Second},
+				Cuts:  []Cut{{0, 2 * time.Second}, {5 * time.Second, 5*time.Second + 1000*time.Millisecond/3*2}},
+				Out:   "out.mp4",
+			},
+			want: slices.Concat(fields(head+" -loop 1 -framerate 30 -t 3 -i intro.png -f lavfi -i anullsrc=r=22050:cl=mono -filter_complex"),
+				[]string{strings.Join([]string{
+					"[0:v]fps=30,select='not(between(n,0,59)+between(n,150,169))',setpts=N/30/TB,scale=1920:1080,format=yuv420p,setsar=1[main]",
+					stillGraph(1, "intro"), "[intro][main]concat=n=2:v=1:a=0[v]"}, ";")},
+				fields("-map [v] -map 2:a -shortest "+enc+" -movflags +faststart out.mp4")),
+		},
+		{
+			name: "no audio: one video stream, no silent source, no -c:a", // decision 103
+			in:   Input{Webm: "rec.webm", Out: "out.mp4", NoAudio: true},
+			want: fields(head + " -filter_complex " + vid +
+				" -map [v] -c:v libx264 -preset veryfast -crf 20 -an -movflags +faststart out.mp4"),
+		},
+		{
+			name: "no audio with cards and a cut still builds the video",
+			in: Input{Webm: "rec.webm", NoAudio: true, Intro: &Still{"intro.png", 3 * time.Second}, Outro: &Still{"outro.png", 3 * time.Second},
+				Cuts: []Cut{{time.Second, 2 * time.Second}}, Out: "out.mp4"},
+			want: slices.Concat(fields(head+" -loop 1 -framerate 30 -t 3 -i intro.png -loop 1 -framerate 30 -t 3 -i outro.png -filter_complex"),
+				[]string{strings.Join([]string{
+					"[0:v]fps=30,select='not(between(n,30,59))',setpts=N/30/TB,scale=1920:1080,format=yuv420p,setsar=1[main]",
+					stillGraph(1, "intro"), stillGraph(2, "outro"), "[intro][main][outro]concat=n=3:v=1:a=0[v]"}, ";")},
+				fields("-map [v] -c:v libx264 -preset veryfast -crf 20 -an -movflags +faststart out.mp4")),
+		},
+		{
+			name: "no audio ignores clips and subtitles it was handed",
+			in:   Input{Webm: "rec.webm", NoAudio: true, Clips: []Clip{{"c1.wav", 0}}, Subs: &Subs{Path: "s.ass", Lang: "eng"}, Out: "out.mp4"},
+			want: fields(head + " -filter_complex " + vid +
+				" -map [v] -c:v libx264 -preset veryfast -crf 20 -an -movflags +faststart out.mp4"),
 		},
 		{
 			name: "no clips: Subs is ignored, no subtitle stream (ARCHITECTURE §4)",
@@ -280,5 +330,46 @@ func TestAssemble_failureKeepsStderrTail(t *testing.T) { // FR-009 edge case
 	lines := strings.Split(e.Error(), "\n")
 	if len(lines) != 20 || lines[0] != "err 11" || lines[19] != "err 30" {
 		t.Errorf("tail = %q, want err 11..err 30", e.Error())
+	}
+}
+
+// The cut filter on a real clip: a 6 s 30 fps test pattern with 2 s..3 s cut
+// loses exactly 30 frames and stays 30 fps. Generated input and real ffmpeg
+// only (no Chromium, no Piper); skipped where ffmpeg is missing.
+func TestAssemble_cutDropsExactlyTheCutFrames(t *testing.T) { // decision 104
+	for _, bin := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(bin + " not on PATH; runs in the dev image")
+		}
+	}
+	dir := t.TempDir()
+	webm := filepath.Join(dir, "rec.webm")
+	gen := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=6", "-c:v", "libvpx", "-b:v", "1M", webm)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate clip: %v\n%s", err, out)
+	}
+	frames := func(in Input) (string, string) {
+		in.Webm, in.Out = webm, filepath.Join(dir, fmt.Sprintf("out%d.mp4", time.Now().UnixNano()))
+		if _, _, err := run(context.Background(), "ffmpeg", buildArgs(in, 0)...); err != nil {
+			t.Fatalf("ffmpeg: %v", err)
+		}
+		n, _, err := run(context.Background(), "ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+			"-show_entries", "stream=nb_read_frames,r_frame_rate", "-of", "csv=p=0", in.Out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(strings.TrimSpace(n), ",")
+		return parts[0], parts[1]
+	}
+	rate, whole := frames(Input{NoAudio: true})
+	_, cut := frames(Input{NoAudio: true, Cuts: []Cut{{2 * time.Second, 3 * time.Second}}})
+	if rate != "30/1" {
+		t.Errorf("frame rate = %s, want 30/1", rate)
+	}
+	w, _ := strconv.Atoi(whole)
+	c, _ := strconv.Atoi(cut)
+	if w-c != 30 {
+		t.Errorf("frames %d without the cut, %d with it: want exactly 30 fewer", w, c)
 	}
 }

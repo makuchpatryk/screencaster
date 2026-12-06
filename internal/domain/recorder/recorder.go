@@ -48,6 +48,7 @@ type Session interface {
 type LaunchOptions struct {
 	VideoDir     string
 	StorageState *script.StorageState
+	HTTP         *script.HTTPAuth
 	StartImage   string // picture the page shows until the first goto paints; "": plain
 }
 
@@ -85,6 +86,7 @@ type Input struct {
 	Lang         string
 	Dir          string               // video output directory
 	StorageState *script.StorageState // nil: logged-out session
+	HTTP         *script.HTTPAuth     // nil: no basic auth, no extra headers (decision 100)
 	StartImage   string               // the start card's picture, continued until the first page loads
 	OnStep       func(i int)
 }
@@ -93,9 +95,13 @@ type Input struct {
 // is placed in the video: the step's start plus narrationLag, measured from the
 // end of the sync marker (never negative), for placing the narration clips
 // (FR-009.1). The assembler cuts the video at the same point (decision 69).
+// Cuts are the stretches of the recording a `skip` wait dropped, in recording
+// time, in order; Offsets are already moved earlier by every cut before them,
+// so they are positions in the cut video (decision 104).
 type Output struct {
 	WebmPath string
 	Offsets  []time.Duration
+	Cuts     []Cut
 }
 
 // Record runs the steps. The first failing step stops everything: the browser
@@ -103,11 +109,12 @@ type Output struct {
 // ends, ctx.Err() is returned. Temp files live under in.Dir; the caller removes
 // them.
 func (r Recorder) Record(ctx context.Context, in Input) (Output, error) {
-	sess, err := r.Launch(ctx, LaunchOptions{VideoDir: in.Dir, StorageState: in.StorageState, StartImage: in.StartImage})
+	sess, err := r.Launch(ctx, LaunchOptions{VideoDir: in.Dir, StorageState: in.StorageState, HTTP: in.HTTP, StartImage: in.StartImage})
 	if err != nil {
 		return Output{}, fmt.Errorf("launch browser (%s): %w", in.Lang, err)
 	}
 	ex := executor.New(sess, executor.Mode{Visuals: true})
+	ex.UseClock(r.Now, r.Sleep)
 
 	if err := sess.Start(); err != nil {
 		sess.Abort()
@@ -126,12 +133,17 @@ func (r Recorder) Record(ctx context.Context, in Input) (Output, error) {
 	t0 := r.Now()
 
 	offsets := make([]time.Duration, len(in.Steps))
-	var narrationEnd time.Duration // where the last placed clip ends, from t0
+	var tl timeline
+	// narrationEnd is where the last placed clip ends, from t0, in recording
+	// time: the tail wait below compares it with the recording clock, not with
+	// the cut video's.
+	var narrationEnd time.Duration
 	for i, step := range in.Steps {
 		start := r.Now()
-		offsets[i] = max(start.Sub(t0), 0) + narrationLag
+		at := max(start.Sub(t0), 0) + narrationLag // recording time
+		offsets[i] = tl.toOutput(at)
 		if clip := in.Clips[i]; clip > 0 {
-			narrationEnd = max(narrationEnd, offsets[i]+clip)
+			narrationEnd = max(narrationEnd, at+clip)
 		}
 		if in.OnStep != nil {
 			in.OnStep(i)
@@ -144,6 +156,11 @@ func (r Recorder) Record(ctx context.Context, in Input) (Output, error) {
 		if err != nil {
 			sess.Abort()
 			return Output{}, stepError(ctx, in.Lang, err)
+		}
+		if step.Skip {
+			// The app has waited; its frames leave the video. Both ends are
+			// measured on the recording clock the offsets use.
+			tl.add(quantise(max(start.Sub(t0), 0), r.Now().Sub(t0)))
 		}
 	}
 
@@ -164,7 +181,7 @@ func (r Recorder) Record(ctx context.Context, in Input) (Output, error) {
 	if path == "" {
 		return Output{}, fmt.Errorf("no video recorded (%s)", in.Lang)
 	}
-	return Output{WebmPath: path, Offsets: offsets}, nil
+	return Output{WebmPath: path, Offsets: offsets, Cuts: tl.cuts}, nil
 }
 
 // waitForClip holds the next step back until start+clip, so a narrated step

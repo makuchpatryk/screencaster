@@ -3,9 +3,11 @@ package wire
 import (
 	"context"
 	"errors"
+	"time"
 
 	"screencaster/internal/adapters/assembler"
 	"screencaster/internal/adapters/browser"
+	"screencaster/internal/app/derive"
 	"screencaster/internal/app/renderer"
 	"screencaster/internal/domain/recorder"
 	"screencaster/internal/domain/shooter"
@@ -22,7 +24,16 @@ func (p recorderPort) Record(ctx context.Context, r renderer.RecordRequest) (ren
 	if err != nil {
 		return renderer.Recording{}, err
 	}
-	return renderer.Recording{Video: out.WebmPath, Offsets: out.Offsets}, nil
+	return recording(out), nil
+}
+
+// recording maps the recorder's output, its cuts included, field by field.
+func recording(out recorder.Output) renderer.Recording {
+	rec := renderer.Recording{Video: out.WebmPath, Offsets: out.Offsets}
+	for _, c := range out.Cuts {
+		rec.Cuts = append(rec.Cuts, renderer.Cut{Start: c.Start, End: c.End})
+	}
+	return rec
 }
 
 func recordInput(r renderer.RecordRequest) recorder.Input {
@@ -32,6 +43,7 @@ func recordInput(r renderer.RecordRequest) recorder.Input {
 		Lang:         r.Lang,
 		Dir:          r.Dir,
 		StorageState: r.StorageState,
+		HTTP:         r.HTTP,
 		StartImage:   r.StartImage,
 		OnStep:       r.OnStep,
 	}
@@ -49,6 +61,7 @@ func shootInput(r renderer.ShootRequest) shooter.Input {
 		Steps:        r.Steps,
 		Dir:          r.Dir,
 		StorageState: r.StorageState,
+		HTTP:         r.HTTP,
 		OnStep:       r.OnStep,
 	}
 }
@@ -70,6 +83,7 @@ func (p assemblerPort) Assemble(ctx context.Context, r renderer.AssembleRequest)
 func assembleInput(r renderer.AssembleRequest) assembler.Input {
 	in := assembler.Input{
 		Webm:    r.Video,
+		NoAudio: r.NoAudio,
 		Intro:   still(r.Intro),
 		Outro:   still(r.Outro),
 		Subs:    subs(r.Subs),
@@ -79,6 +93,9 @@ func assembleInput(r renderer.AssembleRequest) assembler.Input {
 	}
 	for _, c := range r.Clips {
 		in.Clips = append(in.Clips, assembler.Clip{Path: c.Path, Offset: c.Offset})
+	}
+	for _, c := range r.Cuts {
+		in.Cuts = append(in.Cuts, assembler.Cut{Start: c.Start, End: c.End})
 	}
 	return in
 }
@@ -108,4 +125,23 @@ func (cardsPort) Screenshot(ctx context.Context, shots []renderer.Shot) error {
 		bs[i] = browser.Shot{HTML: s.HTML, Out: s.Out}
 	}
 	return launcher().Screenshot(ctx, bs)
+}
+
+// derivePort is derive.Encoder over adapters/assembler.
+type derivePort struct{ ffmpeg assembler.FFmpeg }
+
+func (p derivePort) Duration(ctx context.Context, video string) (time.Duration, error) {
+	return p.ffmpeg.Duration(ctx, video)
+}
+
+func (p derivePort) GIF(ctx context.Context, j derive.GIFJob) error {
+	return p.ffmpeg.GIF(ctx, assembler.GIFInput{
+		Video: j.Video, Out: j.Out, Start: j.Start, Length: j.Length, Width: j.Width, FPS: j.FPS, Colors: j.Colors,
+	})
+}
+
+func (p derivePort) Sheet(ctx context.Context, j derive.SheetJob) error {
+	return p.ffmpeg.Sheet(ctx, assembler.SheetInput{
+		Video: j.Video, Out: j.Out, Every: j.Every, Frames: j.Frames, Width: j.Width, Cols: j.Cols, Rows: j.Rows,
+	})
 }

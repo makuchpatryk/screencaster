@@ -19,6 +19,8 @@ const (
 	goldenSucceeded = `{"createdAt":"2026-10-03T10:15:00Z","finishedAt":"2026-10-03T10:15:00Z","jobId":"job-a","outputs":[{"durationMs":900,"lang":"en","path":"output/x.mp4"}],"script":"demos/ok.yaml","startedAt":"2026-10-03T10:15:00Z","status":"succeeded"}`
 	goldenFailed    = `{"createdAt":"2026-10-03T10:15:00Z","error":{"action":"click","lang":"en","message":"timeout","step":2,"target":"#new"},"finishedAt":"2026-10-03T10:15:00Z","jobId":"job-b","script":"demos/ok.yaml","startedAt":"2026-10-03T10:15:00Z","status":"failed"}`
 	goldenQueued    = `{"createdAt":"2026-10-03T10:15:00Z","jobId":"job-c","position":1,"script":"demos/ok.yaml","status":"queued"}`
+	// A cancelled job has no outputs and no error object (decision D1).
+	goldenCancelled = `{"createdAt":"2026-10-03T10:15:00Z","finishedAt":"2026-10-03T10:15:00Z","jobId":"job-c","script":"demos/ok.yaml","status":"cancelled"}`
 )
 
 func TestGetRenderStatus_jsonIsByteForByteStable(t *testing.T) {
@@ -55,5 +57,29 @@ func TestGetRenderStatus_jsonIsByteForByteStable(t *testing.T) {
 		if got := text(res); res.IsError || got != c.want {
 			t.Errorf("%s status =\n%s\nwant\n%s", c.id, got, c.want)
 		}
+	}
+
+	c := e.call(t, "cancel_render", map[string]any{"jobId": "job-c"})
+	if out := decode[cancelOut](t, c); out.Status != "cancelled" {
+		t.Fatalf("cancel_render = %+v", out)
+	}
+	res := e.call(t, "get_render_status", map[string]any{"jobId": "job-c"})
+	if got := text(res); res.IsError || got != goldenCancelled {
+		t.Errorf("cancelled status =\n%s\nwant\n%s", got, goldenCancelled)
+	}
+}
+
+// explore_page with no new flags returns exactly this text and no image
+// (FR-017): the flags of decision 102 are off by default.
+const goldenExplore = `{"snapshot":"- button \"New project\" -\u003e role=button[name=\"New project\"]","title":"Projects","truncated":false,"url":"http://app/projects"}`
+
+func TestExplorePage_flagsOffJsonIsByteForByteStable(t *testing.T) {
+	e := newEnv(t)
+	res := e.call(t, "explore_page", map[string]any{"url": "http://app/projects"})
+	if len(res.Content) != 1 {
+		t.Errorf("content items = %d, want 1 (no image)", len(res.Content))
+	}
+	if got := text(res); res.IsError || got != goldenExplore {
+		t.Errorf("explore_page =\n%s\nwant\n%s", got, goldenExplore)
 	}
 }

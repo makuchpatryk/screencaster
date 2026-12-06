@@ -1,0 +1,7 @@
+name: demo
+steps:
+  - goto: http://host.docker.internal:3000/
+  - wait: 5000
+    skip: true
+    narration:
+      en: Waiting.

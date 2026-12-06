@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
@@ -23,32 +24,37 @@ import (
 
 var _ jobs.Store = (*Store)(nil)
 
-// ErrNotFound means no job has the requested ID.
-var ErrNotFound = errors.New("job not found")
+// ErrNotFound means no job has the requested ID. It is the use case's error, so
+// the worker and the MCP handlers test for one value.
+var ErrNotFound = jobs.ErrNotFound
 
 // timeLayout is RFC 3339 in UTC, fixed-width to the nanosecond. RFC3339Nano
 // drops trailing zeros, which would break the lexical ordering that FIFO
 // relies on.
 const timeLayout = "2006-01-02T15:04:05.000000000Z"
 
-const schema = `
+const schemaTable = `
 CREATE TABLE IF NOT EXISTS jobs (
   id           TEXT PRIMARY KEY,
   script_path  TEXT NOT NULL,
   demo_name    TEXT NOT NULL,
   languages    TEXT NOT NULL,
   subtitles    INTEGER NOT NULL DEFAULT 0,
-  status       TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed')),
+  audio        INTEGER NOT NULL DEFAULT 1,
+  status       TEXT NOT NULL CHECK (status IN ('queued','running','cancelled','succeeded','failed')),
   created_at   TEXT NOT NULL,
   started_at   TEXT,
   finished_at  TEXT,
   outputs_json TEXT,
   error_json   TEXT,
   script       TEXT
-);
-CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs(status, created_at);`
+);`
 
-const columns = `id, script_path, demo_name, languages, subtitles, status, created_at, started_at, finished_at, outputs_json, error_json, script`
+const schemaIndex = `CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs(status, created_at);`
+
+const schema = schemaTable + "\n" + schemaIndex
+
+const columns = `id, script_path, demo_name, languages, subtitles, audio, status, created_at, started_at, finished_at, outputs_json, error_json, script`
 
 // Store is the job table. now is injected so tests control the timestamps.
 type Store struct {
@@ -94,11 +100,17 @@ func Open(path string, now func() time.Time) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
-	if err := addScriptColumn(db); err != nil {
-		_ = db.Close()
-		return nil, err
+	for _, c := range [][2]string{
+		{"script", "TEXT"},
+		{"subtitles", "INTEGER NOT NULL DEFAULT 0"},
+		{"audio", "INTEGER NOT NULL DEFAULT 1"},
+	} {
+		if err := addColumn(db, c[0], c[1]); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
-	if err := addSubtitlesColumn(db); err != nil {
+	if err := allowCancelledStatus(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -129,58 +141,65 @@ func secure(path string, mode os.FileMode) error {
 	return nil
 }
 
-// addScriptColumn brings a jobs.db from before the script snapshot up to
-// date. Old rows keep a NULL there; Recover has already failed every one that
-// was still queued or running, so none of them is ever rendered.
-func addScriptColumn(db *sql.DB) error {
+// addColumn brings a jobs.db from before a column up to date: it adds the
+// column when the table lacks it, with ddl as its definition. Old rows get the
+// column's own default or NULL, so each caller picks the one that is true for a
+// row written before the feature (script: NULL, a snapshot none was taken of;
+// subtitles: 0, the feature did not exist; audio: 1, narration always was).
+func addColumn(db *sql.DB, name, ddl string) error {
 	rows, err := db.Query(`SELECT name FROM pragma_table_info('jobs')`)
 	if err != nil {
 		return fmt.Errorf("read jobs columns: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var have string
+		if err := rows.Scan(&have); err != nil {
 			return fmt.Errorf("read jobs columns: %w", err)
 		}
-		if name == "script" {
+		if have == name {
 			return nil
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read jobs columns: %w", err)
 	}
-	if _, err := db.Exec(`ALTER TABLE jobs ADD COLUMN script TEXT`); err != nil {
-		return fmt.Errorf("add script column: %w", err)
+	if _, err := db.Exec(`ALTER TABLE jobs ADD COLUMN ` + name + ` ` + ddl); err != nil {
+		return fmt.Errorf("add %s column: %w", name, err)
 	}
 	return nil
 }
 
-// addSubtitlesColumn brings a jobs.db from before FR-021 up to date. Old rows
-// get the column's own default, false: they predate the feature, so that is
-// correct, not a guess.
-func addSubtitlesColumn(db *sql.DB) error {
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('jobs')`)
+// allowCancelledStatus brings a jobs.db from before cancel_render up to date.
+// SQLite cannot change a CHECK constraint, so a table whose status check does
+// not name 'cancelled' is rebuilt in one transaction: same rows, same rowid
+// order (the FIFO tie-break), same index. A fresh or already migrated table is
+// left alone (decision D3). The columns script and subtitles exist by now.
+func allowCancelledStatus(db *sql.DB) error {
+	var ddl string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("read jobs schema: %w", err)
+	}
+	if strings.Contains(ddl, "'cancelled'") {
+		return nil
+	}
+	tx, err := db.Begin()
 	if err != nil {
-		return fmt.Errorf("read jobs columns: %w", err)
+		return fmt.Errorf("migrate jobs: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return fmt.Errorf("read jobs columns: %w", err)
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		strings.Replace(schemaTable, "jobs (", "jobs_new (", 1),
+		`INSERT INTO jobs_new (` + columns + `) SELECT ` + columns + ` FROM jobs ORDER BY rowid`,
+		`DROP TABLE jobs`,
+		`ALTER TABLE jobs_new RENAME TO jobs`,
+		schemaIndex,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("migrate jobs to allow cancelled: %w", err)
 		}
-		if name == "subtitles" {
-			return nil
-		}
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read jobs columns: %w", err)
-	}
-	if _, err := db.Exec(`ALTER TABLE jobs ADD COLUMN subtitles INTEGER NOT NULL DEFAULT 0`); err != nil {
-		return fmt.Errorf("add subtitles column: %w", err)
-	}
-	return nil
+	return tx.Commit()
 }
 
 // Close releases the database.
@@ -241,8 +260,8 @@ func (s *Store) Insert(ctx context.Context, j jobs.NewJob) (int, error) {
 		return 0, err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO jobs (id, script_path, demo_name, languages, subtitles, status, created_at, script) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		j.ID, j.ScriptPath, j.DemoName, string(langs), j.Subtitles, jobs.Queued, s.stamp(), string(j.Script))
+		`INSERT INTO jobs (id, script_path, demo_name, languages, subtitles, audio, status, created_at, script) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.ID, j.ScriptPath, j.DemoName, string(langs), j.Subtitles, j.Audio, jobs.Queued, s.stamp(), string(j.Script))
 	if err != nil {
 		return 0, fmt.Errorf("insert job: %w", err)
 	}
@@ -298,16 +317,50 @@ func (s *Store) Next(ctx context.Context) (jobs.Job, error) {
 	return j, nil
 }
 
-// Start marks the job running.
+// Start marks the job running. It is conditional on the job still being
+// queued, so a job cancel_render removed first is jobs.ErrNotQueued, not
+// resurrected.
 func (s *Store) Start(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = ?, started_at = ? WHERE id = ?`, jobs.Running, s.stamp(), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = ?, started_at = ? WHERE id = ? AND status = ?`,
+		jobs.Running, s.stamp(), id, jobs.Queued)
 	if err != nil {
 		return fmt.Errorf("start job %s: %w", id, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return jobs.ErrNotQueued
 	}
 	return nil
 }
 
-// Finish stores the result: failed when f is not nil, else succeeded. The
+// CancelQueued turns a queued job into cancelled: finished now, snapshot
+// blanked like any terminal job (M4), no outputs and no error. false when the
+// job was not queued.
+func (s *Store) CancelQueued(ctx context.Context, id string) (bool, error) {
+	return s.cancel(ctx, id, jobs.Queued)
+}
+
+// MarkCancelled turns a running job into cancelled, written by the worker once
+// the render has stopped. false when the job was not running.
+func (s *Store) MarkCancelled(ctx context.Context, id string) (bool, error) {
+	return s.cancel(ctx, id, jobs.Running)
+}
+
+func (s *Store) cancel(ctx context.Context, id string, from jobs.Status) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE jobs SET status = ?, finished_at = ?, outputs_json = NULL, error_json = NULL, script = NULL WHERE id = ? AND status = ?`,
+		jobs.Cancelled, s.stamp(), id, from)
+	if err != nil {
+		return false, fmt.Errorf("cancel job %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cancel job %s: %w", id, err)
+	}
+	return n > 0, nil
+}
+
+// Finish stores the result of a running job: failed when f is not nil, else
+// succeeded; a job that is not running (cancelled meanwhile) is left as it is. The
 // script snapshot is cleared too (M4): render has already started (BR-007
 // keeps the row), and a terminal job never needs it again.
 func (s *Store) Finish(ctx context.Context, id string, outs []renderer.Output, f *failure.Failure) error {
@@ -328,8 +381,8 @@ func (s *Store) Finish(ctx context.Context, id string, outs []renderer.Output, f
 		outJSON = string(b)
 	}
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE jobs SET status = ?, finished_at = ?, outputs_json = ?, error_json = ?, script = NULL WHERE id = ?`,
-		status, s.stamp(), outJSON, errJSON, id)
+		`UPDATE jobs SET status = ?, finished_at = ?, outputs_json = ?, error_json = ?, script = NULL WHERE id = ? AND status = ?`,
+		status, s.stamp(), outJSON, errJSON, id, jobs.Running)
 	if err != nil {
 		return fmt.Errorf("finish job %s: %w", id, err)
 	}
@@ -345,7 +398,7 @@ func scan(r rowScanner) (jobs.Job, error) {
 		started, finished, out, err sql.NullString
 		script                      sql.NullString
 	)
-	if e := r.Scan(&j.ID, &j.ScriptPath, &j.DemoName, &langs, &j.Subtitles, &j.Status, &created, &started, &finished, &out, &err, &script); e != nil {
+	if e := r.Scan(&j.ID, &j.ScriptPath, &j.DemoName, &langs, &j.Subtitles, &j.Audio, &j.Status, &created, &started, &finished, &out, &err, &script); e != nil {
 		return jobs.Job{}, e
 	}
 	if script.Valid {

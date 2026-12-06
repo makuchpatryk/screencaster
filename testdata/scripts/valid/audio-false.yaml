@@ -1,0 +1,5 @@
+name: silent
+audio: false
+steps:
+  - goto: http://host.docker.internal:3000/
+  - click: "#go"

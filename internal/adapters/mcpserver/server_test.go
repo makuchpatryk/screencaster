@@ -1,10 +1,14 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io"
+	"math/rand"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,11 +23,13 @@ import (
 
 	"screencaster/internal/adapters/osfs"
 	"screencaster/internal/adapters/sqlite"
+	"screencaster/internal/app/derive"
 	"screencaster/internal/app/explorer"
 	"screencaster/internal/app/jobs"
 	"screencaster/internal/app/reach"
 	"screencaster/internal/app/renderer"
 	"screencaster/internal/domain/executor"
+	"screencaster/internal/domain/failure"
 	"screencaster/internal/domain/script"
 	"screencaster/internal/domain/voices"
 )
@@ -37,7 +43,10 @@ steps:
 
 // fakePage is the explorer's browser: goto and click only, click "#missing"
 // fails.
-type fakePage struct{ executor.Page }
+type fakePage struct {
+	executor.Page
+	png []byte // what ViewportPNG returns; nil: a 1200x800 white picture
+}
 
 func (fakePage) Goto(string) error { return nil }
 func (fakePage) Click(sel string) error {
@@ -46,7 +55,14 @@ func (fakePage) Click(sel string) error {
 	}
 	return nil
 }
-func (fakePage) Start() error                  { return nil }
+func (fakePage) Start() error                 { return nil }
+func (fakePage) VisibleText() (string, error) { return "Projects\nNew project", nil }
+func (f fakePage) ViewportPNG() ([]byte, error) {
+	if f.png != nil {
+		return f.png, nil
+	}
+	return whitePNG(1200, 800), nil
+}
 func (fakePage) Abort()                        {}
 func (fakePage) AriaSnapshot() (string, error) { return `- button "New project"`, nil }
 func (fakePage) Count(string) (int, error)     { return 1, nil }
@@ -65,6 +81,10 @@ type env struct {
 	cat    voices.Catalog
 	// launched records what the explorer's browser was opened with.
 	launched []explorer.LaunchOptions
+	// busy makes the derivative tools find the render lock held.
+	busy bool
+	// png is what the explorer page shows; nil: a white picture.
+	png []byte
 	// probe is what check_url's one request does; nil answers 200.
 	probe func(ctx context.Context, u *url.URL) (reach.Response, error)
 }
@@ -109,9 +129,19 @@ func newEnvAt(t *testing.T, now func() time.Time) *env {
 		WorkDir: e.work, Store: e.store, Worker: e.worker,
 		Explorer: explorer.Explorer{Launch: func(_ context.Context, o explorer.LaunchOptions) (explorer.Session, error) {
 			e.launched = append(e.launched, o)
-			return fakePage{}, nil
+			return fakePage{png: e.png}, nil
 		}},
-		Files:       osfs.FS{},
+		Files: osfs.FS{},
+		Derive: derive.Service{
+			WorkDir: e.work, TmpDir: filepath.Join(e.work, ".screencaster", "tmp", "derive"), Files: osfs.FS{},
+			Enc: fakeEncoder{dur: 40 * time.Second},
+			Lock: func() (func(), error) {
+				if e.busy {
+					return nil, derive.ErrBusy
+				}
+				return func() {}, nil
+			},
+		},
 		Voices:      func() (voices.Catalog, error) { return e.cat, nil },
 		NewID:       func() string { return "job-" + string(rune('a'+n.Add(1)-1)) },
 		HostAddress: testHostAddress,
@@ -200,7 +230,7 @@ func TestServer_listsToolsAndPrompt(t *testing.T) {
 		}
 	}
 	slices.Sort(tools)
-	if want := []string{"check_url", "create_plan", "explore_page", "get_options", "get_render_status", "get_script_schema", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
+	if want := []string{"cancel_render", "check_url", "contact_sheet", "create_plan", "explore_page", "get_options", "get_render_status", "get_script_schema", "mp4_to_gif", "render_video", "take_screenshots", "wait_for_render"}; !slices.Equal(tools, want) {
 		t.Errorf("tools = %v, want %v", tools, want)
 	}
 
@@ -547,6 +577,12 @@ func TestGetOptions(t *testing.T) {
 		if o.HostAddress != testHostAddress {
 			t.Errorf("hostAddress = %q, want %q", o.HostAddress, testHostAddress)
 		}
+		// Decision 107: the defaults come from the constants the tools use.
+		d := o.Derivatives
+		if d.GIF.Width != derive.DefaultGIF.Width || d.GIF.FPS != 8 || d.GIF.Colors != 64 || d.GIF.MaxSizeMB != nil ||
+			d.ContactSheet.Every != 5 || d.ContactSheet.Width != 480 || d.ContactSheet.Cols != 4 || d.ContactSheet.MaxFrames != 12 {
+			t.Errorf("derivatives = %+v", d)
+		}
 		raw, err := json.Marshal(o)
 		if err != nil {
 			t.Fatal(err)
@@ -727,7 +763,7 @@ func TestPrompt_createDemo(t *testing.T) {
 		"Render only after approval",
 		"Never show the YAML for approval",
 		"Without `AskUserQuestion`, ask the same questions one per message",
-		"write no `narration` and no `subtitles`",
+		"write `audio: false` and no `narration` or `subtitles`",
 		"helpers/image.yaml`",
 	} {
 		if !strings.Contains(got, want) {
@@ -744,7 +780,9 @@ func TestPrompt_createDemo(t *testing.T) {
 		"propose another name",
 		"Read `.screencaster/<name>/specs/<name>.md`, then fill every section",
 		"leave no `TODO`",
-		"Never write cookies, localStorage, tokens or a storageState into specs/<name>.md",
+		"Never write cookies, localStorage, tokens, a storageState, a password or a header value into specs/<name>.md",
+		"httpCredentials",
+		"extraHTTPHeaders",
 		"read specs/<name>.md again (the developer may have edited it; the file wins)",
 		"change its line to `Status: approved`",
 		"Write no YAML and call neither `render_video` nor `take_screenshots` unless specs/<name>.md says `Status: approved`",
@@ -937,5 +975,357 @@ func TestRenderVideo_jobRendersTheSubmittedScript(t *testing.T) {
 	j := <-got
 	if j.ID != out.JobID || string(j.Script) != validScript || j.ScriptPath != "demos/ok.yaml" {
 		t.Errorf("job = %s %q %q, want the submitted script", j.ID, j.ScriptPath, j.Script)
+	}
+}
+
+// startWorker runs the env's worker until the test ends.
+func (e *env) startWorker(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.worker.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+// queue submits demos/ok.yaml and returns the job id.
+func (e *env) queue(t *testing.T) string {
+	t.Helper()
+	e.writeFile("demos/ok.yaml", validScript)
+	return decode[renderOut](t, e.call(t, "render_video", map[string]any{"script": "demos/ok.yaml"})).JobID
+}
+
+// FR-A: the wait returns the terminal status of a job that ends meanwhile.
+func TestWaitForRender_returnsWhenTheJobEnds(t *testing.T) {
+	e := newEnv(t)
+	release := make(chan struct{})
+	e.render = func(context.Context, jobs.Job) ([]renderer.Output, error) {
+		<-release
+		return []renderer.Output{{Lang: "en", Path: filepath.Join(e.work, "x.mp4"), DurationMs: 5}}, nil
+	}
+	id := e.queue(t)
+	e.startWorker(t)
+	go func() { time.Sleep(50 * time.Millisecond); close(release) }()
+
+	st := decode[statusOut](t, e.call(t, "wait_for_render", map[string]any{"jobId": id, "timeoutMs": 5000}))
+	if st.Status != "succeeded" || len(st.Outputs) != 1 || st.Outputs[0].Path != "x.mp4" {
+		t.Errorf("status = %+v", st)
+	}
+}
+
+// FR-A: at the timeout a job that has not ended is returned, not an error.
+func TestWaitForRender_timeoutReturnsCurrentStatus(t *testing.T) {
+	e := newEnv(t)
+	id := e.queue(t) // no worker: stays queued
+	start := time.Now()
+	res := e.call(t, "wait_for_render", map[string]any{"jobId": id, "timeoutMs": 50})
+	st := decode[statusOut](t, res)
+	if st.Status != "queued" || st.Position != 1 {
+		t.Errorf("status = %+v, want queued at position 1", st)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("waited %s for a 50 ms timeout", time.Since(start))
+	}
+}
+
+func TestWaitForRender_failureCarriesTheStep(t *testing.T) {
+	e := newEnv(t)
+	e.render = func(context.Context, jobs.Job) ([]renderer.Output, error) {
+		step := 2
+		return nil, &failure.Failure{Step: &step, Lang: "en", Action: "click", Target: "#new", Message: "timeout"}
+	}
+	id := e.queue(t)
+	e.startWorker(t)
+	st := decode[statusOut](t, e.call(t, "wait_for_render", map[string]any{"jobId": id}))
+	if st.Status != "failed" || st.Error == nil || *st.Error.Step != 2 || st.Error.Target != "#new" {
+		t.Errorf("status = %+v", st)
+	}
+}
+
+func TestWaitForRender_rangeAndUnknownJobAreToolErrors(t *testing.T) {
+	e := newEnv(t)
+	id := e.queue(t)
+	for _, ms := range []int{0, -1, 300001} {
+		res := e.call(t, "wait_for_render", map[string]any{"jobId": id, "timeoutMs": ms})
+		if !res.IsError || !strings.Contains(text(res), "timeoutMs must be between 1 and 300000") {
+			t.Errorf("timeoutMs %d: %v %q", ms, res.IsError, text(res))
+		}
+	}
+	for _, tool := range []string{"wait_for_render", "cancel_render"} {
+		res := e.call(t, tool, map[string]any{"jobId": "nope"})
+		if !res.IsError || text(res) != "job not found: nope" {
+			t.Errorf("%s unknown: %v %q", tool, res.IsError, text(res))
+		}
+	}
+}
+
+func TestCancelRender_queuedJobIsCancelledAndNeverRuns(t *testing.T) {
+	e := newEnv(t)
+	id := e.queue(t)
+	if out := decode[cancelOut](t, e.call(t, "cancel_render", map[string]any{"jobId": id})); out.Status != "cancelled" || out.JobID != id {
+		t.Fatalf("cancel = %+v", out)
+	}
+	var ran atomic.Bool
+	e.render = func(context.Context, jobs.Job) ([]renderer.Output, error) { ran.Store(true); return nil, nil }
+	e.startWorker(t)
+	e.worker.Notify()
+	st := decode[statusOut](t, e.call(t, "wait_for_render", map[string]any{"jobId": id}))
+	if st.Status != "cancelled" || st.Position != 0 || st.Error != nil || st.Outputs != nil {
+		t.Errorf("status = %+v", st)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if ran.Load() {
+		t.Error("a cancelled queued job was rendered")
+	}
+	// Cancelling twice is harmless.
+	if out := decode[cancelOut](t, e.call(t, "cancel_render", map[string]any{"jobId": id})); out.Status != "cancelled" {
+		t.Errorf("second cancel = %+v", out)
+	}
+}
+
+func TestCancelRender_runningJobStopsAndFreesTheQueue(t *testing.T) {
+	e := newEnv(t)
+	started := make(chan struct{})
+	e.render = func(ctx context.Context, j jobs.Job) ([]renderer.Output, error) {
+		if j.ID == "job-a" {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []renderer.Output{{Lang: "en", Path: filepath.Join(e.work, "x.mp4")}}, nil
+	}
+	first := e.queue(t)
+	second := decode[renderOut](t, e.call(t, "render_video", map[string]any{"script": "demos/ok.yaml"})).JobID
+	e.startWorker(t)
+	<-started
+
+	if out := decode[cancelOut](t, e.call(t, "cancel_render", map[string]any{"jobId": first})); out.Status != "cancelled" {
+		t.Fatalf("cancel = %+v", out)
+	}
+	if st := decode[statusOut](t, e.call(t, "wait_for_render", map[string]any{"jobId": second})); st.Status != "succeeded" {
+		t.Errorf("next job = %+v, want succeeded", st)
+	}
+}
+
+func TestCancelRender_finishedJobIsToolError(t *testing.T) {
+	e := newEnv(t)
+	e.render = func(context.Context, jobs.Job) ([]renderer.Output, error) { return nil, nil }
+	id := e.queue(t)
+	e.startWorker(t)
+	decode[statusOut](t, e.call(t, "wait_for_render", map[string]any{"jobId": id}))
+	res := e.call(t, "cancel_render", map[string]any{"jobId": id})
+	if !res.IsError || text(res) != "job already finished: succeeded" {
+		t.Errorf("cancel finished: %v %q", res.IsError, text(res))
+	}
+}
+
+// Regression guard for an SDK bump: one session's calls run concurrently, so a
+// cancel_render goes through while a wait_for_render blocks (the SDK handles
+// every call but initialize asynchronously, go-sdk#26).
+func TestCancelRender_worksWhileAWaitBlocks(t *testing.T) {
+	e := newEnv(t)
+	started := make(chan struct{})
+	e.render = func(ctx context.Context, _ jobs.Job) ([]renderer.Output, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	id := e.queue(t)
+	e.startWorker(t)
+	<-started
+
+	waited := make(chan statusOut, 1)
+	go func() {
+		res, err := e.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "wait_for_render", Arguments: map[string]any{"jobId": id, "timeoutMs": 20000}})
+		if err != nil || res.IsError {
+			waited <- statusOut{Status: "error"}
+			return
+		}
+		waited <- decode[statusOut](t, res)
+	}()
+	time.Sleep(50 * time.Millisecond) // the wait is in flight
+
+	if out := decode[cancelOut](t, e.call(t, "cancel_render", map[string]any{"jobId": id})); out.Status != "cancelled" {
+		t.Fatalf("cancel = %+v", out)
+	}
+	select {
+	case st := <-waited:
+		if st.Status != "cancelled" {
+			t.Errorf("wait returned %+v, want cancelled", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait_for_render never returned after the cancel")
+	}
+}
+
+// Decision 100: explore_page takes the script's httpCredentials and
+// extraHTTPHeaders, parsed by the script's own rules, and they reach the
+// explorer's browser.
+func TestExplorePage_httpAuthReachesTheBrowser(t *testing.T) {
+	e := newEnv(t)
+	e.call(t, "explore_page", map[string]any{
+		"url":              "http://172.17.0.1:3000/",
+		"httpCredentials":  map[string]any{"username": "u", "password": "p", "origin": "http://172.17.0.1:3000"},
+		"extraHTTPHeaders": map[string]any{"X-Token": "t"},
+	})
+	if len(e.launched) != 1 || e.launched[0].HTTP == nil {
+		t.Fatalf("launched = %+v", e.launched)
+	}
+	a := e.launched[0].HTTP
+	if a.Credentials.Origin != "http://172.17.0.1:3000" || a.Headers["X-Token"] != "t" {
+		t.Errorf("auth = %+v", a)
+	}
+	e.call(t, "explore_page", map[string]any{"url": "http://172.17.0.1:3000/"})
+	if e.launched[1].HTTP != nil {
+		t.Errorf("a call without the fields got %+v", e.launched[1].HTTP)
+	}
+}
+
+func TestExplorePage_badAuthIsToolErrorWithoutTheValue(t *testing.T) {
+	e := newEnv(t)
+	const secret = "S3cr3t-canary-9f2"
+	for name, args := range map[string]map[string]any{
+		"origin with user info": {"httpCredentials": map[string]any{"username": "u", "password": secret, "origin": "http://u:" + secret + "@h"}},
+		"reserved header":       {"extraHTTPHeaders": map[string]any{"Cookie": secret}},
+		"newline in value":      {"extraHTTPHeaders": map[string]any{"X-A": secret + "\r\nX-B: 1"}},
+	} {
+		args["url"] = "http://172.17.0.1:3000/"
+		res := e.call(t, "explore_page", args)
+		if !res.IsError || strings.Contains(text(res), secret) || !strings.HasPrefix(text(res), "/") {
+			t.Errorf("%s: %v %q", name, res.IsError, text(res))
+		}
+	}
+	if len(e.launched) != 0 {
+		t.Errorf("a browser was launched for invalid auth: %+v", e.launched)
+	}
+}
+
+func TestExploreSchema_listsTheAuthInputs(t *testing.T) {
+	for _, want := range []string{`"httpCredentials"`, `"extraHTTPHeaders"`} {
+		if !strings.Contains(string(exploreSchema), want) {
+			t.Errorf("exploreSchema lacks %s", want)
+		}
+	}
+}
+
+func whitePNG(w, h int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = 255
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		panic(err)
+	}
+	return b.Bytes()
+}
+
+func noisePNG(w, h int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rnd := rand.New(rand.NewSource(1))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = uint8(rnd.Intn(256)), uint8(rnd.Intn(256)), uint8(rnd.Intn(256)), 255
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		panic(err)
+	}
+	return b.Bytes()
+}
+
+// Decision 102: text adds the visible text to the JSON and no image.
+func TestExplorePage_textFlagAddsTheVisibleText(t *testing.T) {
+	e := newEnv(t)
+	res := e.call(t, "explore_page", map[string]any{"url": "http://app/projects", "text": true})
+	out := decode[exploreOut](t, res)
+	if out.Text != "Projects\nNew project" || out.TextTruncated || out.ScreenshotOmitted {
+		t.Errorf("out = %+v", out)
+	}
+	if len(res.Content) != 1 || !strings.Contains(text(res), `"text":"Projects\nNew project"`) {
+		t.Errorf("content = %d items, text %q", len(res.Content), text(res))
+	}
+}
+
+// Decision 102: screenshot adds one image/png content item, 960 px wide, after
+// the same JSON text a plain call gets.
+func TestExplorePage_screenshotFlagAddsAnImage(t *testing.T) {
+	e := newEnv(t)
+	res := e.call(t, "explore_page", map[string]any{"url": "http://app/projects", "screenshot": true})
+	if res.IsError || len(res.Content) != 2 {
+		t.Fatalf("content = %d items, error %v", len(res.Content), res.IsError)
+	}
+	if text(res) != goldenExplore {
+		t.Errorf("text = %s, want the flags-off text %s", text(res), goldenExplore)
+	}
+	img, ok := res.Content[1].(*mcp.ImageContent)
+	if !ok || img.MIMEType != "image/png" {
+		t.Fatalf("second item = %#v, want image/png", res.Content[1])
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(img.Data))
+	if err != nil || cfg.Width != 960 || cfg.Height != 640 {
+		t.Errorf("image = %+v, %v; want 960x640", cfg, err)
+	}
+	if out := decode[exploreOut](t, res); out.ScreenshotOmitted {
+		t.Errorf("out = %+v", out)
+	}
+}
+
+func TestExplorePage_oversizedScreenshotIsLeftOutWithAFlag(t *testing.T) {
+	e := newEnv(t)
+	e.png = noisePNG(1000, 450)
+	res := e.call(t, "explore_page", map[string]any{"url": "http://app/projects", "screenshot": true})
+	out := decode[exploreOut](t, res)
+	if len(res.Content) != 1 || !out.ScreenshotOmitted || !strings.Contains(text(res), `"screenshotOmitted":true`) {
+		t.Errorf("content = %d items, out = %+v", len(res.Content), out)
+	}
+}
+
+func TestExploreSchema_listsTextAndScreenshot(t *testing.T) {
+	for _, want := range []string{`"text": {"type": "boolean"`, `"screenshot": {"type": "boolean"`} {
+		if !strings.Contains(string(exploreSchema), want) {
+			t.Errorf("exploreSchema lacks %s", want)
+		}
+	}
+}
+
+// Decision 103: render_video's audio overrides the script's and is stored
+// resolved, like subtitles, for the worker to replay.
+func TestRenderVideo_audioOverrideIsResolvedAndStored(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("demos/ok.yaml", validScript)
+	stored := func(args map[string]any) bool {
+		out := decode[renderOut](t, e.call(t, "render_video", args))
+		j, err := e.store.Get(context.Background(), out.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j.Audio
+	}
+	if !stored(map[string]any{"script": "demos/ok.yaml"}) {
+		t.Error("a plain script must store audio true")
+	}
+	if stored(map[string]any{"script": "demos/ok.yaml", "audio": false}) {
+		t.Error("audio: false must be stored")
+	}
+	// A silent override makes narration optional: no pl text is needed.
+	out := decode[renderOut](t, e.call(t, "render_video", map[string]any{"script": "demos/ok.yaml", "languages": []string{"en", "pl"}, "audio": false}))
+	if out.Status != "queued" {
+		t.Errorf("silent two-language render = %+v", out)
+	}
+	// The script's own key counts when there is no override.
+	e.writeFile("demos/silent.yaml", strings.Replace(validScript, "steps:", "audio: false\nsteps:", 1))
+	if stored(map[string]any{"script": "demos/silent.yaml"}) {
+		t.Error("the script's audio: false must be stored")
+	}
+}
+
+// A screenshots job stores audio true and replays it: accepted, a no-op (the
+// decision 90 pattern).
+func TestTakeScreenshots_storesAudioTrueAndReplaysIt(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("demos/shots.yaml", "name: shots\ntype: screenshots\nsteps:\n  - goto: http://host.docker.internal:3000/\n  - screenshot: true\n")
+	out := decode[renderOut](t, e.call(t, "take_screenshots", map[string]any{"script": "demos/shots.yaml"}))
+	j, err := e.store.Get(context.Background(), out.JobID)
+	if err != nil || !j.Audio {
+		t.Errorf("job = %+v, %v; want Audio true", j, err)
 	}
 }

@@ -19,6 +19,18 @@
       "description": "Session the browser starts with, in the shape of Playwright's context.storageState(): cookies and localStorage. Omit for a fresh, logged-out session. It holds secrets: keep the script out of git.",
       "$ref": "#/$defs/storageState"
     },
+    "httpCredentials": {
+      "description": "HTTP basic authentication for one origin, sent when that origin asks for it. It holds a secret: keep the script out of git. For a token use extraHTTPHeaders.",
+      "$ref": "#/$defs/httpCredentials"
+    },
+    "extraHTTPHeaders": {
+      "description": "Headers added to every request the page makes, to every host it loads from, third parties included. They hold secrets: keep the script out of git. Not for cookies: use storageState.",
+      "$ref": "#/$defs/httpHeaders"
+    },
+    "audio": {
+      "description": "false makes a silent video: no audio stream, no narration spoken, no voice needed and no subtitles. Default true (omitted is the same). Render-time override: --audio, or render_video's audio.",
+      "type": "boolean"
+    },
     "outputDir": {
       "description": "Where MP4s are written, relative to the demo file's folder and inside the working directory. Default output.",
       "type": "string",
@@ -100,6 +112,22 @@
         }
       },
       "else": { "type": "boolean" }
+    },
+    "httpCredentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["username", "password", "origin"],
+      "properties": {
+        "username": { "type": "string", "minLength": 1, "maxLength": 256, "description": "no colon" },
+        "password": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "origin": { "type": "string", "minLength": 1, "maxLength": 256, "description": "the only origin the password is sent to: scheme://host or scheme://host:port, no path" }
+      }
+    },
+    "httpHeaders": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 4096 }
     },
     "storageState": {
       "type": "object",
@@ -216,6 +244,10 @@
           "const": false,
           "description": "false hides this step's subtitle cue; narration is still spoken"
         },
+        "skip": {
+          "const": true,
+          "description": "Only on `wait: <ms>` (and nothing else on the step): the app really waits, but those frames are cut from the video, so a long wait costs render time and no video time. Narration of later steps moves earlier by the cut."
+        },
         "goto": {
           "description": "Absolute http(s) URL of the page to open, e.g. https://example.com/projects",
           "type": "string",
@@ -251,10 +283,22 @@
           }
         },
         "wait": {
-          "description": "Milliseconds to sleep (an integer, 1 to 300000; all the ms waits of one script add up to at most 900000, 15 minutes), or a selector to wait for until visible (30 s limit)",
+          "description": "Milliseconds to sleep (an integer, 1 to 300000; the ms waits of one script, and the timeouts of its text and idle waits, add up to at most 900000, 15 minutes), a selector to wait for until visible (30 s limit), or an object: { text } waits until that text is visible somewhere in the page (DOM text only: a canvas or a terminal drawn on one has none), { idle } waits until the viewport has not changed for that many ms (200 to 300000, a terminal or a spinner needs no selector); both take an optional timeout in ms (1 to 300000, default 30000) and fail the step when it passes",
           "if": { "type": "integer" },
           "then": { "minimum": 1, "maximum": 300000 },
-          "else": { "$ref": "#/$defs/selector" }
+          "else": {
+            "if": { "type": "object" },
+            "then": {
+              "additionalProperties": false,
+              "oneOf": [{ "required": ["text"] }, { "required": ["idle"] }],
+              "properties": {
+                "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+                "idle": { "type": "integer", "minimum": 200, "maximum": 300000 },
+                "timeout": { "type": "integer", "minimum": 1, "maximum": 300000 }
+              }
+            },
+            "else": { "$ref": "#/$defs/selector" }
+          }
         },
         "screenshot": {
           "description": "Capture a PNG (screenshots scripts only): true for the viewport, or { selector | fullPage | clip, annotate }",
@@ -279,12 +323,21 @@
           }
         }
       },
-      "if": { "required": ["narration", "subtitles"] },
-      "then": { "minProperties": 3, "maxProperties": 3 },
+      "if": { "required": ["skip"] },
+      "then": {
+        "required": ["wait"],
+        "properties": { "wait": { "type": "integer" } },
+        "minProperties": 2,
+        "maxProperties": 2
+      },
       "else": {
-        "if": { "anyOf": [{ "required": ["narration"] }, { "required": ["subtitles"] }] },
-        "then": { "minProperties": 2, "maxProperties": 2 },
-        "else": { "minProperties": 1, "maxProperties": 1 }
+        "if": { "required": ["narration", "subtitles"] },
+        "then": { "minProperties": 3, "maxProperties": 3 },
+        "else": {
+          "if": { "anyOf": [{ "required": ["narration"] }, { "required": ["subtitles"] }] },
+          "then": { "minProperties": 2, "maxProperties": 2 },
+          "else": { "minProperties": 1, "maxProperties": 1 }
+        }
       }
     }
   }
