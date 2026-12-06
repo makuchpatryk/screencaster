@@ -68,7 +68,7 @@ Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of 
 
 The `screencaster` image name comes from `make image`, or `docker tag ghcr.io/makuchpatryk/screencaster screencaster`.
 
-Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render. `get_render_status` gives output paths relative to the project folder, so a video is at `<project>/<path>` on your machine.
+Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render. The storyboard is saved as the plan `.screencaster/<name>/specs/<name>.md` (made by the `create_plan` tool, editable by hand); nothing is written or rendered until it says `Status: approved`. `get_render_status` gives output paths relative to the project folder, so a video is at `<project>/<path>` on your machine.
 
 ## Chromium sandbox
 
@@ -82,7 +82,7 @@ Chromium's own sandbox is on by default (decision 83) and never falls back to `-
 
 ## Docs
 
-[PRD](docs/PRD.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [CODE_QUALITY](docs/CODE_QUALITY.md)
+[PRD](docs/PRD.md) · [FLOWS](docs/FLOWS.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [CODE_QUALITY](docs/CODE_QUALITY.md)
 
 ## Development
 

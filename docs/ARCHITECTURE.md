@@ -77,7 +77,7 @@ internal/
     assembler/             ffmpeg: mix, cards, transcode, mux, tags, subs    FR-009, FR-021
     tts/                   Engine contract; piper/ (the only Piper code), wav/ (clip length)  FR-003
     sqlite/                jobs table, stored JSON, startup clean-up          FR-014, FR-015
-    mcpserver/             MCP tools and prompt                               FR-012, 013, 017, 018, 019, 020, 022
+    mcpserver/             MCP tools and prompt                               FR-012, 013, 017, 018, 019, 020, 022, 023
     lock/                  flock-based render lock                            §6.3
     osfs/                  the real file system behind renderer.Files and setup.Files
     download/              HTTP fetch with sha256 check, tar.gz/zip extract (setup only)  Decision 77, 82
@@ -291,6 +291,7 @@ stateDiagram-v2
 ├── voices/*                   extra voices for the active TTS provider (Piper: *.onnx + .json, FR-016)
 └── .screencaster/
     ├── <name>/                one folder per task made by create_demo (decision 88)
+    │   ├── specs/<name>.md    the plan: created by create_plan, filled by Claude, never read by the server (decision 95)
     │   ├── schema/<name>.yaml     the script; its default outputDir is ../output
     │   ├── output/            <name>.<lang>.<ts>.mp4, never overwritten; <name>/screenshots/NN.png
     │   └── helpers/*          mock environments and card pictures; Claude writes and runs them
@@ -304,6 +305,7 @@ stateDiagram-v2
 - `runId` is the job UUID (MCP) or a random ID (CLI). The temp dir is removed on success and on abort.
 - MCP startup removes stale `tmp/*`, only while it holds the render lock (§6.3).
 - A task folder is named like the script's `name`; `tmp`, `helpers` and `manual` are not task names (`renderer.taskOf` and `Prepare`, decision 88). Scripts outside `.screencaster/<task>/schema/` (such as `demos/*.yaml`) keep the default `output` next to them. Screencaster never starts a helper.
+- `create_plan` (`adapters/mcpserver/plan.go`) makes `<task>/` and `specs/` with mode `0700` and the plan with `Files.CreateExcl`, and refuses any existing task folder; its path check is `renderer.PathInside`, the one the script path uses (decision 95).
 - `.screencaster/` belongs in the project's `.gitignore`.
 
 ## 12. Docker image
@@ -405,6 +407,7 @@ Numbering continues the PRD Decisions Log (last: 43). 44–55, 58–60, 62–64,
 | 92 | `script.MaxWaitMs` (300000) is the one-wait limit, held equal to the schema's `wait` `maximum` by a drift test, and `script.MaxTotalWaitMs` (900000) caps the sum of explicit `wait: <ms>` per script (`waitErrors`: one error at the first crossing step). The executor's `Pause` is deliberately not cut by `ActionTimeout` (`TestRun_waitMsIsNotBoundedByActionTimeout`). A long wait holds the FIFO queue longer (BR-008) and records a long static WebM; the cap is the bound, there is no runtime job timeout | Raise one limit only; count selector waits; a runtime job timeout | The total is checkable at queue time, which a measured time is not. "Explicit-wait cap" names what it bounds: total time is explicit waits plus page actions plus TTS and assembly. |
 | 93 | `get_render_status` returns each output `path` relative to the working directory (`relativeOutput` in `adapters/mcpserver`: `filepath.Rel`, `ToSlash`, unchanged when the result leaves the directory or fails). It is applied in `toStatusOut`, so `jobs.db` keeps the absolute path and the worker, logs and CLI are untouched. New rows always sit under the working directory (`renderer.within` builds `OutputDir` lexically under `WorkDir`) | Store relative paths (migration; the worker and CLI need absolute ones); a `hostPath` beside `path` | The developer opens `<project>/<path>` on the host whatever the container mount; one conversion at the presentation edge, no schema change. |
 | 94 | `get_options.hostAddress` comes from `adapters/host.HostAddress(ctx, Env)` with injected file check, lookup and route reader, run once in `cmd/screencaster-mcp` and passed as `Deps.HostAddress`; `DefaultGateway` parses the `/proc/net/route` default row (hex gateway, little-endian). `check_url` is `app/reach.Checker` over a `Prober` port; the pure policy is `domain/netpolicy` (`AllowAddr`, `AllowURL`); the only net-facing code is `adapters/reach` (Go `http.Client`, 5 s, no proxy, a `DialContext` that checks every resolved address and dials only those, `CheckRedirect` through the policy), wired by `wire.Reach`. `depguard` limits `net/http` to `adapters/download`, `adapters/reach` (and `adapters/browser` for `DetectContentType`, `tests/e2e`). Amends 79: the wrapper still passes no `--add-host`; the gateway lookup in Go is adopted for `hostAddress` only | A wrapper-set `SCREENCASTER_HOST_ADDRESS`; `check_url` through Chromium; any name that resolves to a private address; no `check_url` | One answer for every MCP client, a check with fast, reliable status and dial-time IP control, and no DNS for LLM-chosen names. The cost is a named NFR-003 exception and a residual port-probing surface on private ranges. |
+| 95 | The guided creation keeps its storyboard in `.screencaster/<name>/specs/<name>.md`. `create_plan` (`adapters/mcpserver/plan.go`, template embedded as `spec_template.md`) writes the empty template: name check `script.ValidName` (`script.NamePattern`, a test holds it equal to the schema's `name.pattern`), `renderer.IsReservedTask`, `renderer.PathInside` (symlinks resolved, the check `ScriptPath` now delegates to), refusal of any existing task folder, `MkdirAll` `0700`, `CreateExcl`, a partial file removed on error. The server never parses the file; the `Status: draft` to `approved` gate is a sentence of the `create_demo` prompt, marker-tested. `render_video`, `take_screenshots`, `existingDemos` and `demos/*.yaml` are untouched. Amends 89 | A gate in `render_video` (couples render to a Markdown file, breaks existing task folders); the storyboard as structured tool input (second schema); an approve tool; a separate `app` package for the plan | The plan outlives the session and the developer can edit it, at the price of a model that ignores the prompt still being able to render a draft. `mcpserver` gains one small file write, next to `create_demo`, instead of a package of its own. |
 
 ## 17. Open items for spikes
 

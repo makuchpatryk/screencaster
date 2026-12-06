@@ -53,7 +53,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 - **Exceptions:** A declared sleep, `wait: <ms>`, is not a page action: its own value (1–300000 ms) and the per-script cap on explicit waits (900000 ms, FR-002, decision 92) bound it, not the 30 s timeout.
 
 ### BR-005: No review gate on the output
-- **Rule:** A successfully rendered MP4 is final. The only approval is the storyboard of a guided creation (BP-004), given before the first render; the script (YAML) is never submitted for approval. The developer reviews by watching the video and requests changes via chat.
+- **Rule:** A successfully rendered MP4 is final. The only approval is the storyboard of a guided creation (BP-004), kept in the plan file `specs/<name>.md` (FR-023) and given before the first render; the script (YAML) is never submitted for approval. The developer reviews by watching the video and requests changes via chat.
 - **Applies to:** Outputs.
 - **Exceptions:** None.
 
@@ -114,9 +114,9 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 ### BP-004: Guided creation via slash command
 1. Developer runs `/mcp__screencaster__create_demo [description]` in Claude Code.
 2. Claude Code calls `get_options` to learn the installed voices, defaults and existing demo names.
-3. Claude Code interviews the developer, one question per call with a recommended answer, only on what the description does not already answer: topic and goal, audience, length, the app's address and login, languages and a voice per language, audio and subtitles, start and end cards and their picture, what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared with other demos.
-4. Claude Code explores the app (`explore_page`), shows a storyboard (scenes, narration, seconds) that the developer approves or changes, writes the YAML with the answers (`languages`, `voices`, `meta`) to `.screencaster/<name>/schema/<name>.yaml`, writes any mock environment into `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`) and starts it, and runs BP-001 steps 4–6, stopping the mock when the job ends.
-- **Exceptions:** No description given → the first question is what the demo should show. Nothing renders before the storyboard is approved; the YAML is never submitted for approval (BR-005).
+3. Claude Code interviews the developer, one question per call with a recommended answer, only on what the description does not already answer: topic and goal (right after it, `create_plan` (FR-023) creates the plan file `.screencaster/<name>/specs/<name>.md`), audience, length, the app's address and login, languages and a voice per language, audio and subtitles, start and end cards and their picture, what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared with other demos.
+4. Claude Code explores the app (`explore_page`), fills the plan file with the storyboard (scenes, narration, seconds), shows it and the developer approves or changes it (the developer may also edit the file by hand); Claude Code re-reads the file, sets `Status: approved` and only then writes the YAML with the answers (`languages`, `voices`, `meta`) to `.screencaster/<name>/schema/<name>.yaml`, writes any mock environment into `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`) and starts it, and runs BP-001 steps 4–6, stopping the mock when the job ends.
+- **Exceptions:** No description given → the first question is what the demo should show. Nothing is written or rendered before the plan file says `Status: approved`; the YAML is never submitted for approval (BR-005). The gate is in the prompt only: the server does not read the file (decision 95).
 - **Related rules:** BR-002, BR-005, BR-011.
 
 ## 7. Assumptions & Risks
@@ -196,7 +196,7 @@ None identified by user.
 ### UF-004: Guided creation
 1. Developer types `/mcp__screencaster__create_demo invite a user to a project`.
 2. Claude Code calls `get_options`, then interviews the developer one question at a time, each with a recommended answer:
-   - topic and goal (a title is proposed from it),
+   - topic and goal (a title is proposed from it; a task name is proposed and `create_plan` creates `.screencaster/<name>/specs/<name>.md`),
    - audience (release notes / sales / marketing),
    - length,
    - the app's address and, if it needs a login, the storage state (cookies and localStorage),
@@ -205,8 +205,8 @@ None identified by user.
    - start and end cards, and their picture (the developer's, or generated),
    - what to show and what to avoid.
 3. Developer answers each question, or replies "defaults" to accept the recommended answer for the rest.
-4. Claude Code explores the app and shows a storyboard (title, audience, length, languages, audio, cards, numbered scenes with narration and seconds). The developer approves it or asks for changes.
-5. After approval Claude Code writes the script, renders, and reports the MP4 path(s).
+4. Claude Code explores the app, fills the plan file with the storyboard (title, audience, length, languages, audio, cards, numbered scenes with narration and seconds) and shows it. The developer approves it or asks for changes, in chat or by editing the file.
+5. After approval Claude Code re-reads the file, sets `Status: approved`, writes the script, renders, and reports the MP4 path(s).
 - **Error states:** No voice installed for a requested language → Claude Code reports it and offers the languages that have voices.
 - **Empty states:** No description passed → the first question is what the demo should show.
 
@@ -431,15 +431,16 @@ None identified by user.
 - **Implements:** BP-004
 - **Description:** The `screencaster-mcp` server must expose an MCP prompt named `create_demo` (shown in Claude Code as `/mcp__screencaster__create_demo`) with one optional string argument `description`. The prompt text must instruct Claude Code to:
   1. call `get_options` (its `hostAddress` is the host the app's URL is built on);
-  2. interview the developer, one question per call (`AskUserQuestion`, 2-4 options, recommended first), skipping anything the description already answers and never guessing, in this order: topic and goal (first when there is no description), audience, length, the app's address and login, languages (default EN) and a voice for each (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audio (narration yes or no) and subtitles, start and end cards, the card picture (the developer's file or a generated one), what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared. Replying "defaults" accepts the recommended answer for the remaining questions; a client without `AskUserQuestion` gets the same questions one per message;
+  2. interview the developer, one question per call (`AskUserQuestion`, 2-4 options, recommended first), skipping anything the description already answers and never guessing, in this order: topic and goal (first when there is no description; right after it, propose a task name and call `create_plan`, FR-023), audience, length, the app's address and login, languages (default EN) and a voice for each (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audio (narration yes or no) and subtitles, start and end cards, the card picture (the developer's file or a generated one), what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared. Replying "defaults" accepts the recommended answer for the remaining questions; a client without `AskUserQuestion` gets the same questions one per message;
   3. confirm the app answers with `check_url`, then explore it with `explore_page`;
-  4. write the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds) and ask `Approve and build` or `Change something` before the first render; on a change, update it and ask again; render only after approval;
-  5. write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, choosing a `name` not in `existingDemos` and not `tmp`, `helpers` or `manual`; put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
+  4. fill `.screencaster/<name>/specs/<name>.md` (Read it first) with the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds), in the developer's language, with no `TODO` left and no secret (no cookies, localStorage, tokens or storageState: only whether a login is needed), and ask `Approve and build` or `Change something` before the first render; on a change, edit the file and ask again; after approval read the file again (the developer may have edited it; the file wins), set `Status: approved`, and write no YAML and call neither `render_video` nor `take_screenshots` unless it says so;
+  5. write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, using as `name` the task name chosen for the plan (not in `existingDemos`, not `tmp`, `helpers` or `manual`); put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
   6. call `render_video`, poll `get_render_status`, and report the output paths;
   7. never show the YAML for approval (BR-005): the developer approves the storyboard and reviews the video.
 - **Acceptance criteria:**
   - Given `prompts/get` for `create_demo` with `description: "invite a user"`, when called, then the returned messages include the description and instructions 1–7.
   - Given `prompts/get` for `create_demo`, when called, then the text asks the interview questions one per call in the order of instruction 2, requires the storyboard approval before the first `render_video`, and says to ask the same questions one per message when `AskUserQuestion` is unavailable.
+  - Given `prompts/get` for `create_demo`, when called, then the text calls `create_plan` right after the topic question and before `explore_page`, fills `specs/<name>.md` with no `TODO` and no secrets, re-reads it after approval and sets `Status: approved`, and says to write no YAML and call neither `render_video` nor `take_screenshots` unless the file says `Status: approved`; the prompt stays under 7168 bytes.
   - Given `prompts/list`, when called, then `create_demo` is listed.
 
 ### FR-020: Screenshots
@@ -480,6 +481,21 @@ None identified by user.
   - Given an app bound to `127.0.0.1` only, when called with the same URL, then the tool error says `connection refused` and names `0.0.0.0`.
   - Given `http://169.254.169.254/`, `http://8.8.8.8/` or `http://evil.example/`, when called, then a tool error is returned and no connection is made.
   - Given a URL that redirects to `http://169.254.169.254/`, when called, then a tool error is returned and no connection is made to it.
+
+### FR-023: MCP tool `create_plan`
+- **Implements:** BP-004, BR-005, BR-006
+- **Description:** The `screencaster-mcp` server must expose `create_plan` so the guided creation (FR-019) keeps its storyboard in a file the developer can read and edit: an empty plan template at `.screencaster/<name>/specs/<name>.md`, in the demo's task folder (decision 88) beside `schema/`, `output/` and `helpers/`.
+  - **Input:** `{ "name": string }`, the task name: `^[a-z0-9-]{1,64}$`, the same rule as the script's `name`, and not `tmp`, `helpers` or `manual`.
+  - **Output:** `{ path, status }`: `path` is relative to the project directory, slash-separated (`.screencaster/<name>/specs/<name>.md`); `status` is always `draft`.
+  - **Template:** a heading with the name, a `Status: draft` line, a comment that Claude fills the file in the developer's language and never writes cookies, localStorage, tokens or a storageState into it, then the sections Title, Audience, Length, App, Languages and voices, Audio and subtitles, Start and end cards, Helpers, Show and avoid and Scenes, each holding `TODO`. The server never reads the file back; whether it is filled or approved is the prompt's rule (FR-019, decision 95).
+  - **Behavior:** Refuses, writing nothing, when the task folder `.screencaster/<name>/` exists in any state (BR-006); creates the folder and `specs/` with mode `0700` and the file with `CreateExcl`; removes a half-written file on a write error (BR-004); resolves symlinks like `render_video`'s script path (security audit M3).
+- **Edge cases:** A bad name → tool error `name must match ^[a-z0-9-]{1,64}$: <name>`. A reserved name → `task folder name is reserved: <name>`. An existing folder → `task folder already exists: .screencaster/<name>/`, followed by `; its plan is .screencaster/<name>/specs/<name>.md: read it and continue from it` when that file exists. A path that resolves outside the project directory → `name must stay inside the working directory: .screencaster/<name>`.
+- **Acceptance criteria:**
+  - Given `create_plan { name: "invite-user" }` and no such folder, when called, then `.screencaster/invite-user/specs/invite-user.md` exists with `Status: draft`, every section heading and the name in its title, and the result is `{ path: ".screencaster/invite-user/specs/invite-user.md", status: "draft" }`.
+  - Given a folder `.screencaster/invite-user/` with or without a plan, when called with that name, then a tool error is returned, the error names `specs/invite-user.md` only when it exists, and no file is created or changed.
+  - Given `Bad_Name`, `a/b`, a 65-character name, `tmp`, `helpers` or `manual`, when called, then a tool error is returned and nothing is written.
+  - Given `.screencaster/<name>` as a symlink to a folder outside the project, when called with that name, then a tool error is returned and nothing is written there.
+  - Given the template, when read, then it holds no cookies, localStorage, tokens or storageState, only the instruction not to write them.
 
 # Part III — Technical
 
@@ -587,7 +603,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 - **Definition of done:** The CLI e2e test passes inside the image, and a host app is reachable via host.docker.internal.
 
 ### M5: MCP server & queue
-- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / `.mcp.json`), FR-017, FR-018, FR-019, FR-022.
+- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / `.mcp.json`), FR-017, FR-018, FR-019, FR-022, FR-023.
 - **Depends on:** M4
 - **Definition of done:** From Claude Code, a natural-language request produces an EN MP4, and asking for Polish adds a PL MP4. `explore_page` returns usable selectors, `/mcp__screencaster__create_demo` asks for languages and voices before rendering, three queued jobs run sequentially, and restart recovery is verified.
 
@@ -676,6 +692,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 | 92 | One `wait: <ms>` may sleep up to 300000 ms (was 30000), and the explicit `wait: <ms>` of a script add up to at most 900000 ms (15 min), checked in `script.Parse` with the schema `maximum` held equal to the constant by a test. A declared sleep is exempt from BR-004's 30 s bound. Amends BR-004 and FR-008. See ARCHITECTURE.md §16 decision 92. | Raise the single limit only (many long waits make an unbounded job for the FIFO queue); count selector waits or measured time (not known at queue time); a hard runtime job timeout (larger change) | User choice. 300000 and a sum cap; 900000 proposed and accepted as the default. A long wait holds the FIFO queue (BR-008) for as long as it runs. |
 | 93 | `get_render_status` returns `outputs[].path` relative to the project (working) directory in every layout; `jobs.db` keeps the absolute path the worker produced (conversion at the MCP presentation edge). A stored path outside the working directory is returned unchanged; the CLI output stays absolute (FR-011). Amends FR-013. See ARCHITECTURE.md §16 decision 93. | Store relative paths (a migration, and the worker, logs and CLI need absolute ones); a second `hostPath` field via a wrapper env | User choice. The developer opens `<project>/<path>` whatever the container mount; no schema change. |
 | 94 | `get_options.hostAddress` is detected in Go at startup (`adapters/host`): `localhost` outside a container, else `host.docker.internal` if it resolves, else the default gateway from `/proc/net/route`, else `""`. New tool `check_url` (FR-022) makes one guarded GET with a Go HTTP client, restricted to the host, loopback and private addresses by a pure policy (`domain/netpolicy`), and is a named exception to NFR-003 beside `adapters/download`. Amends 79: the wrapper still sets no `--add-host`, but the server now reads the gateway for `hostAddress`. See ARCHITECTURE.md §16 decision 94. | The wrapper sets `SCREENCASTER_HOST_ADDRESS` (users without the wrapper get nothing); `check_url` through Chromium (slower, weaker redirect and IP control); allow any name that resolves to a private address (DNS for LLM-chosen names); no `check_url` | User choice. One answer for every client, and a check that fails with a cause instead of a render failing at step 1. |
+| 95 | The storyboard of a guided creation is saved to `.screencaster/<name>/specs/<name>.md`. New tool `create_plan` (FR-023) writes an empty template (`Status: draft`, TODO sections); Claude fills it, the developer approves with `AskUserQuestion` or edits the file, Claude re-reads it (the file wins) and sets `Status: approved`. Only then does the prompt write YAML or queue a render. The gate is in the `create_demo` prompt only; `render_video`, `take_screenshots`, `existingDemos` and `demos/*.yaml` are unchanged. `create_plan` refuses any existing task folder. Amends 89 (the storyboard lived only in chat). See ARCHITECTURE.md §16 decision 95. | A gate in `render_video` (couples render to a Markdown file, breaks existing task folders); the whole storyboard as tool input (second schema, large call); an approve tool (one line of state); a separate `app` package for the plan | User choice. The plan outlives the session and the developer can edit it; the server stays free of Markdown parsing. A model that ignores the prompt can still render a draft: accepted. |
 
 ## 21. Open Questions
 None.

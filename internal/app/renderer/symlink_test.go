@@ -81,6 +81,22 @@ func TestScriptPath_symlinkOutsideRefused(t *testing.T) {
 	}
 }
 
+func TestPathInside_symlinkOutsideRefusedWithTheField(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".screencaster"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, ".screencaster", "x")); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(".screencaster", "x")
+	_, err := PathInside(osFiles{}, dir, "name", p)
+	if err == nil || err.Error() != "name must stay inside the working directory: "+p {
+		t.Fatalf("PathInside() error = %v, want the symlink-outside error naming the field", err)
+	}
+}
+
 // A dangling symlink must be refused even when it would stay inside the
 // working directory if it resolved: EvalSymlinks on it fails regardless of
 // where the (missing) target would be.
