@@ -76,8 +76,13 @@ type Request struct {
 	// FR-021). A screenshots script accepts `false` (a no-op: the MCP worker
 	// replays the stored flag) and refuses `true` (decision 90).
 	Subtitles *bool
-	Progress  Progress
-	Log       func(msg string)
+	// Audio, when set, overrides the script's audio on/off, the same shape
+	// (decision 103). false makes a silent video: no narration, no voices, no
+	// TTS, no audio stream. A screenshots script ignores it (the MCP worker
+	// replays the stored flag, which is true by default).
+	Audio    *bool
+	Progress Progress
+	Log      func(msg string)
 }
 
 // Progress reports step i (1-based) of n for lang; target is the selector or
@@ -97,6 +102,8 @@ type Plan struct {
 	Outro     Card
 	// Subtitles is nil when the track is off (FR-021).
 	Subtitles *subtitle.Style
+	// Audio is false for a silent video: Voices is nil and no clip is made.
+	Audio bool
 }
 
 // Card is a resolved start or end card. Off means none. Image, when not empty,
@@ -133,6 +140,7 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 	}
 
 	shots := s.Kind() == script.TypeScreenshots
+	audio := resolveAudio(req.Audio, s)
 	var (
 		langs  []string
 		chosen map[string]string
@@ -147,10 +155,13 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 		}
 	} else {
 		langs = script.Languages(req.LangOverride, s.Languages)
-		errs = script.Validate(s, langs)
-		var voiceErrs failure.ValidationErrors
-		chosen, voiceErrs = voices.Resolve(langs, s.Voices, catalog)
-		errs = append(errs, voiceErrs...)
+		// A silent video has no narration to cover and no voice to need.
+		if audio {
+			errs = script.Validate(s, langs)
+			var voiceErrs failure.ValidationErrors
+			chosen, voiceErrs = voices.Resolve(langs, s.Voices, catalog)
+			errs = append(errs, voiceErrs...)
+		}
 	}
 
 	// Paths in a demo resolve against the demo's folder, so a demo and its
@@ -187,7 +198,9 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 		outro, outroErrs = resolveCard(files, "outro", s.Outro, Card{Subtitle: title}, demoDir, req.WorkDir)
 		errs = append(errs, introErrs...)
 		errs = append(errs, outroErrs...)
-		subs = resolveSubtitles(req.Subtitles, s.Subtitles)
+		if audio {
+			subs = resolveSubtitles(req.Subtitles, s.Subtitles)
+		} // subtitles are cut from narration: a silent video has none
 	}
 	if len(errs) > 0 {
 		return Plan{}, errs
@@ -203,7 +216,18 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 		Intro:     intro,
 		Outro:     outro,
 		Subtitles: subs,
+		Audio:     audio,
 	}, nil
+}
+
+// resolveAudio turns the script's audio field and a render-time override into
+// on or off (decision 103, the BR-002 override pattern): the override wins,
+// then the script, then on.
+func resolveAudio(override *bool, s script.Script) bool {
+	if override != nil {
+		return *override
+	}
+	return s.AudioOn()
 }
 
 // resolveSubtitles turns the script's subtitles field and a render-time

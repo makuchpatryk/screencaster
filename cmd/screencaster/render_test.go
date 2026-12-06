@@ -73,6 +73,34 @@ func TestRun_subtitlesFlag(t *testing.T) { // FR-011, FR-021
 	}
 }
 
+func TestRun_audioFlag(t *testing.T) { // FR-011, decision 103
+	tests := []struct {
+		name string
+		args []string
+		want *bool
+	}{
+		{"absent: no override", []string{"render", "demos/a.yaml"}, nil},
+		{"bare flag: true", []string{"render", "demos/a.yaml", "--audio"}, boolPtr(true)},
+		{"=false: false", []string{"render", "demos/a.yaml", "--audio=false"}, boolPtr(false)},
+		{"=true: true", []string{"render", "demos/a.yaml", "--audio=true"}, boolPtr(true)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got renderer.Request
+			fake := func(_ context.Context, req renderer.Request) ([]renderer.Output, error) {
+				got = req
+				return nil, nil
+			}
+			if code := run(context.Background(), tt.args, "/work", fake, setupConfig{}, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if !reflect.DeepEqual(got.Audio, tt.want) {
+				t.Errorf("Audio = %v, want %v", derefBool(got.Audio), derefBool(tt.want))
+			}
+		})
+	}
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // derefBool prints a *bool for test failure messages without a nil deref.

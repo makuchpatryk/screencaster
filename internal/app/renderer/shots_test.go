@@ -463,3 +463,18 @@ func TestShotFile_matchesEveryNameShotNameGives(t *testing.T) {
 		}
 	}
 }
+
+// Decision D1: cancel_render ends a screenshots run through ctx like a video
+// one; nothing reaches outputDir and the run dir goes.
+func TestRender_screenshotsCancelPublishesNothing(t *testing.T) {
+	dir, files := workDir(shotsScript)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sh := &fakeShooter{n: 2}
+
+	_, err := Render(ctx, shotsDeps(&fakes{}, sh, files), request(dir))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	assertNoLeftovers(t, files, dir)
+}

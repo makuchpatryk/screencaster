@@ -45,6 +45,7 @@ type fakes struct {
 	asmErr   error
 	cardsErr error
 	cancel   context.CancelFunc // called during the first Record, if set
+	recCuts  []Cut              // the cuts every Record reports
 
 	recIn    []RecordRequest
 	asmIn    []AssembleRequest
@@ -118,7 +119,7 @@ func (f *fakes) Record(ctx context.Context, in RecordRequest) (Recording, error)
 		offsets[i] = time.Duration(i) * time.Second
 	}
 	f.files.write(webm, "webm")
-	return Recording{Video: webm, Offsets: offsets}, nil
+	return Recording{Video: webm, Offsets: offsets, Cuts: f.recCuts}, nil
 }
 
 func (f *fakes) Assemble(_ context.Context, in AssembleRequest) (Assembly, error) {
@@ -192,6 +193,26 @@ func TestRender_ttsRunsBeforeRecordingPerLanguage(t *testing.T) { // FR-003, FR-
 	}
 	if !reflect.DeepEqual(f.log, want) {
 		t.Errorf("calls =\n%q\nwant\n%q", f.log, want)
+	}
+}
+
+func TestRender_httpAuthReachesTheRecorderOnly(t *testing.T) { // decision 100
+	dir, files := workDir(twoStepsEnPl + "httpCredentials: {username: u, password: p, origin: 'http://h:3000'}\nextraHTTPHeaders: {X-Token: t}\n")
+	f := &fakes{}
+	if _, err := Render(context.Background(), f.deps(files), request(dir)); err != nil {
+		t.Fatal(err)
+	}
+	a := f.recIn[0].HTTP
+	if a == nil || a.Credentials == nil || a.Credentials.Origin != "http://h:3000" || a.Headers["X-Token"] != "t" {
+		t.Errorf("recorder auth = %+v", a)
+	}
+	f2 := &fakes{}
+	dir2, files2 := workDir(twoStepsEnPl)
+	if _, err := Render(context.Background(), f2.deps(files2), request(dir2)); err != nil {
+		t.Fatal(err)
+	}
+	if f2.recIn[0].HTTP != nil {
+		t.Errorf("a script without auth got %+v", f2.recIn[0].HTTP)
 	}
 }
 

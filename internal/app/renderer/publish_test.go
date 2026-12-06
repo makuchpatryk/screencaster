@@ -159,3 +159,34 @@ func TestPublish_crossDeviceRollsBack(t *testing.T) { // BR-004, rule 5
 		t.Errorf("output dir = %v, want empty: the copied en and any .part removed", got)
 	}
 }
+
+// PublishFile is the publish rule of the derivative tools: the target must not
+// exist (BR-006), and a move across file systems never leaves dst half-written.
+func TestPublishFile(t *testing.T) {
+	files := newMemFS()
+	files.write("/work/.screencaster/tmp/derive/a.gif", "gif")
+	if err := PublishFile(files, "/work/.screencaster/tmp/derive/a.gif", "/work/out/a.gif"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := files.read("/work/out/a.gif"); b != "gif" || files.exists("/work/.screencaster/tmp/derive/a.gif") {
+		t.Errorf("target = %q, temp still there: %v", b, files.exists("/work/.screencaster/tmp/derive/a.gif"))
+	}
+
+	files.write("/work/tmp2.gif", "new")
+	err := PublishFile(files, "/work/tmp2.gif", "/work/out/a.gif")
+	if err == nil || !strings.Contains(err.Error(), "output already exists: /work/out/a.gif") {
+		t.Fatalf("err = %v, want output already exists", err)
+	}
+	if b, _ := files.read("/work/out/a.gif"); b != "gif" {
+		t.Errorf("an existing output was overwritten with %q", b)
+	}
+
+	files.mount = "/work"
+	files.write("/tmp/b.gif", "bgif")
+	if err := PublishFile(files, "/tmp/b.gif", "/work/out/b.gif"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := files.read("/work/out/b.gif"); b != "bgif" || files.exists("/work/out/b.gif.part") {
+		t.Errorf("cross-device publish = %q, part left: %v", b, files.exists("/work/out/b.gif.part"))
+	}
+}

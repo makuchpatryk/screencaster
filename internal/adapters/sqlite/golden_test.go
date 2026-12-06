@@ -51,6 +51,9 @@ func TestStoredJSON_isByteForByteStable(t *testing.T) { // PRD §13
 		{"step", nil, &failure.Failure{Step: &step, Lang: "en", Action: "click", Target: "#x", Message: "timeout"}},
 		{"plain", nil, failure.Assembly("en", "boom")},
 	} {
+		if err := s.Start(ctx, c.id); err != nil { // Finish only changes a running job
+			t.Fatal(err)
+		}
 		if err := s.Finish(ctx, c.id, c.outs, c.f); err != nil {
 			t.Fatal(err)
 		}

@@ -12,6 +12,35 @@ import (
 	"screencaster/internal/domain/script"
 )
 
+// Decision 100: basic auth is scoped to its origin; headers are copied; no auth
+// leaves the context as it always was.
+func TestContextAuth(t *testing.T) {
+	if c, h := contextAuth(nil); c != nil || h != nil {
+		t.Errorf("nil auth = %v, %v; want nil, nil", c, h)
+	}
+	headers := map[string]string{"X-Token": "t"}
+	c, h := contextAuth(&script.HTTPAuth{
+		Credentials: &script.HTTPCredentials{Username: "u", Password: "p", Origin: "http://172.17.0.1:3000"},
+		Headers:     headers,
+	})
+	if c == nil || c.Username != "u" || c.Password != "p" || c.Origin == nil || *c.Origin != "http://172.17.0.1:3000" {
+		t.Errorf("credentials = %+v", c)
+	}
+	if h["X-Token"] != "t" || len(h) != 1 {
+		t.Errorf("headers = %v", h)
+	}
+	h["X-Token"] = "changed"
+	if headers["X-Token"] != "t" {
+		t.Error("contextAuth shares the script's map")
+	}
+	if c, h := contextAuth(&script.HTTPAuth{Headers: headers}); c != nil || h == nil {
+		t.Errorf("headers only = %v, %v", c, h)
+	}
+	if c, h := contextAuth(&script.HTTPAuth{Credentials: &script.HTTPCredentials{Origin: "http://h"}}); c == nil || h != nil {
+		t.Errorf("credentials only = %v, %v", c, h)
+	}
+}
+
 // The script's storage state must reach Playwright field for field.
 func TestPlaywrightState_mapsEveryField(t *testing.T) {
 	got, err := playwrightState(&script.StorageState{

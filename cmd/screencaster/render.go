@@ -49,7 +49,7 @@ func run(ctx context.Context, args []string, workDir string, render renderFunc, 
 
 func renderCmd(workDir string, render renderFunc, stdout, stderr io.Writer) *cobra.Command {
 	var langs []string
-	var subs bool
+	var subs, audio bool
 	cmd := &cobra.Command{
 		Use:   "render <script>",
 		Short: "Render a script synchronously, without the job queue",
@@ -59,11 +59,16 @@ func renderCmd(workDir string, render renderFunc, stdout, stderr io.Writer) *cob
 			if cmd.Flags().Changed("subtitles") {
 				subsOverride = &subs
 			}
+			var audioOverride *bool
+			if cmd.Flags().Changed("audio") {
+				audioOverride = &audio
+			}
 			outs, err := render(cmd.Context(), renderer.Request{
 				WorkDir:      workDir,
 				ScriptPath:   args[0],
 				LangOverride: langs,
 				Subtitles:    subsOverride,
+				Audio:        audioOverride,
 				Progress: func(lang string, i, n int, action, target string) {
 					if target != "" {
 						target = " " + target
@@ -89,5 +94,7 @@ func renderCmd(workDir string, render renderFunc, stdout, stderr io.Writer) *cob
 	cmd.Flags().StringSliceVar(&langs, "lang", nil, "languages to render, overriding the script (e.g. en,pl)")
 	cmd.Flags().BoolVar(&subs, "subtitles", false, "override the script's subtitles on/off")
 	cmd.Flags().Lookup("subtitles").NoOptDefVal = "true" // bare --subtitles means true, like --lang's shape
+	cmd.Flags().BoolVar(&audio, "audio", true, "override the script's audio on/off; --audio=false renders a silent video")
+	cmd.Flags().Lookup("audio").NoOptDefVal = "true"
 	return cmd
 }

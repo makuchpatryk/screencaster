@@ -25,7 +25,34 @@ type fakePage struct {
 	calls  []string
 	failOn string
 	err    error
+
+	// What the page shows, one entry per call; the last repeats. Page waits.
+	texts    []string
+	frames   [][]byte
+	snapshot string
+	nText    int
+	nFrame   int
 }
+
+func (f *fakePage) VisibleText() (string, error) {
+	if len(f.texts) == 0 {
+		return "", nil
+	}
+	i := min(f.nText, len(f.texts)-1)
+	f.nText++
+	return f.texts[i], nil
+}
+
+func (f *fakePage) ViewportPNG() ([]byte, error) {
+	if len(f.frames) == 0 {
+		return nil, nil
+	}
+	i := min(f.nFrame, len(f.frames)-1)
+	f.nFrame++
+	return f.frames[i], nil
+}
+
+func (f *fakePage) AriaSnapshot() (string, error) { return f.snapshot, nil }
 
 func (f *fakePage) rec(name string, args ...any) error {
 	f.calls = append(f.calls, fmt.Sprintf(name+"(%s)", fmt.Sprint(args...)))

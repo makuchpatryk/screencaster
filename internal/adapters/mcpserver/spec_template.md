@@ -2,7 +2,7 @@
 
 Status: draft
 
-<!-- Filled in by Claude after the interview, in the developer's language. Never write cookies, localStorage, tokens or a storageState here: say only whether a login is needed. Status becomes "approved" only after the developer approves this plan. -->
+<!-- Filled in by Claude after the interview, in the developer's language. Never write cookies, localStorage, tokens or a storageState here: say only whether a login is needed. Never write a password or a header value either. Status becomes "approved" only after the developer approves this plan. -->
 
 ## Title
 TODO
@@ -14,7 +14,7 @@ TODO: release-notes, sales or marketing
 TODO: seconds (about 150 spoken words per minute)
 
 ## App
-TODO: address (http://<hostAddress>:<port>/...); login needed: yes or no
+TODO: address (http://<hostAddress>:<port>/...); login needed: no, or which kind (storageState, HTTP basic auth, header token)
 
 ## Languages and voices
 TODO: language codes and the voice for each

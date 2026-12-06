@@ -119,6 +119,9 @@ func TestQueue_getRoundTrip(t *testing.T) {
 	}
 
 	f := &failure.Failure{Step: &step, Lang: "en", Action: "click", Target: "#x", Message: "timeout"}
+	if err := s.Start(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Finish(ctx, "b", nil, f); err != nil {
 		t.Fatal(err)
 	}
@@ -408,5 +411,226 @@ INSERT INTO jobs (id, script_path, demo_name, languages, status, created_at, scr
 	got, err := s.Get(context.Background(), "new")
 	if err != nil || !got.Subtitles {
 		t.Errorf("new row = %+v, %v; want Subtitles true", got, err)
+	}
+}
+
+// Decision D1: cancel_render. A cancelled job round-trips with no outputs, no
+// error and no snapshot, and leaves the FIFO.
+func TestCancelQueued_removesFromQueueAndPosition(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	insert(t, s, "a", "b", "c")
+
+	ok, err := s.CancelQueued(ctx, "b")
+	if err != nil || !ok {
+		t.Fatalf("CancelQueued = %v, %v", ok, err)
+	}
+	j, err := s.Get(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != jobs.Cancelled || j.Outputs != nil || j.Error != nil || j.Script != nil || j.FinishedAt == nil || j.Position != 0 {
+		t.Errorf("cancelled job = %+v", j)
+	}
+	if pos, _ := s.Position(ctx, "c"); pos != 2 {
+		t.Errorf("position of c = %d, want 2 (a, then c)", pos)
+	}
+	if again, err := s.CancelQueued(ctx, "b"); err != nil || again {
+		t.Errorf("second CancelQueued = %v, %v; want false", again, err)
+	}
+}
+
+// A job cancelled while the worker held it must not start.
+func TestStart_afterCancelQueuedIsErrNotQueued(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	insert(t, s, "a")
+	if ok, err := s.CancelQueued(ctx, "a"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := s.Start(ctx, "a"); !errors.Is(err, jobs.ErrNotQueued) {
+		t.Errorf("Start = %v, want ErrNotQueued", err)
+	}
+	if j, _ := s.Get(ctx, "a"); j.Status != jobs.Cancelled {
+		t.Errorf("status = %s, want cancelled", j.Status)
+	}
+}
+
+func TestMarkCancelled_onlyRunningJobsAndFinishKeepsIt(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	insert(t, s, "a", "b")
+	if ok, _ := s.MarkCancelled(ctx, "a"); ok {
+		t.Error("MarkCancelled changed a queued job")
+	}
+	if err := s.Start(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.MarkCancelled(ctx, "a"); err != nil || !ok {
+		t.Fatalf("MarkCancelled = %v, %v", ok, err)
+	}
+	// The worker never finishes a cancelled job, but the guard keeps a late
+	// Finish from overwriting it.
+	if err := s.Finish(ctx, "a", []renderer.Output{{Lang: "en", Path: "p"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	j, _ := s.Get(ctx, "a")
+	if j.Status != jobs.Cancelled || j.Outputs != nil || j.StartedAt == nil {
+		t.Errorf("job = %+v, want cancelled, started, no outputs", j)
+	}
+}
+
+func TestRecover_leavesCancelledJobsAlone(t *testing.T) { // BR-009
+	s := openStore(t)
+	ctx := context.Background()
+	insert(t, s, "a")
+	if ok, _ := s.CancelQueued(ctx, "a"); !ok {
+		t.Fatal("not cancelled")
+	}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := s.Get(ctx, "a"); j.Status != jobs.Cancelled || j.Error != nil {
+		t.Errorf("job = %+v, want cancelled untouched", j)
+	}
+}
+
+// A jobs.db from before cancel_render has a status CHECK that rejects
+// 'cancelled'; Open rebuilds the table and keeps rows, FIFO order and index.
+func TestOpen_rebuildsOldStatusCheck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`CREATE TABLE jobs (
+  id TEXT PRIMARY KEY, script_path TEXT NOT NULL, demo_name TEXT NOT NULL, languages TEXT NOT NULL,
+  subtitles INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed')),
+  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, outputs_json TEXT, error_json TEXT, script TEXT);
+CREATE INDEX jobs_status_created ON jobs(status, created_at);
+INSERT INTO jobs (id, script_path, demo_name, languages, subtitles, status, created_at, script) VALUES
+  ('z', 'demos/z.yaml', 'z', '["en"]', 1, 'queued', '2026-10-03T10:15:00.000000000Z', 'name: z'),
+  ('a', 'demos/a.yaml', 'a', '["en"]', 0, 'queued', '2026-10-03T10:15:00.000000000Z', 'name: a'),
+  ('d', 'demos/d.yaml', 'd', '["en"]', 0, 'succeeded', '2026-10-03T10:00:00.000000000Z', NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	open := func() *Store {
+		s, err := Open(path, func() time.Time { return instant })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	ctx := context.Background()
+	// Same timestamp: rowid order z, a must survive the copy.
+	next, err := s.Next(ctx)
+	if err != nil || next.ID != "z" || !next.Subtitles {
+		t.Fatalf("Next = %+v, %v; want z first with its subtitles flag", next, err)
+	}
+	if pos, _ := s.Position(ctx, "a"); pos != 2 {
+		t.Errorf("position of a = %d, want 2", pos)
+	}
+	if ok, err := s.CancelQueued(ctx, "a"); err != nil || !ok {
+		t.Fatalf("CancelQueued on a migrated table = %v, %v", ok, err)
+	}
+	var idx int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'jobs_status_created'`).Scan(&idx); err != nil || idx != 1 {
+		t.Errorf("index count = %d, %v; want 1", idx, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = open() // a second Open changes nothing
+	defer func() { _ = s.Close() }()
+	if j, err := s.Get(ctx, "a"); err != nil || j.Status != jobs.Cancelled {
+		t.Errorf("after reopen: %+v, %v", j, err)
+	}
+	if j, err := s.Get(ctx, "d"); err != nil || j.Status != jobs.Succeeded {
+		t.Errorf("old succeeded row: %+v, %v", j, err)
+	}
+}
+
+// M4 / decision 100: the snapshot holds every secret field of the script
+// (storageState, httpCredentials, extraHTTPHeaders); it is cleared as one at a
+// terminal status.
+func TestTerminalJobs_blankASnapshotWithHTTPAuth(t *testing.T) {
+	const yaml = "name: a\nhttpCredentials: {username: u, password: s3cr3t, origin: 'http://h'}\nextraHTTPHeaders: {X-Token: s3cr3t}\n"
+	s := openStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"done", "cancelled", "interrupted"} {
+		if _, err := s.Insert(ctx, jobs.NewJob{ID: id, ScriptPath: "demos/a.yaml", Script: []byte(yaml), DemoName: "a", Languages: []string{"en"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Start(ctx, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, "done", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.CancelQueued(ctx, "cancelled"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"done", "cancelled", "interrupted"} {
+		var script sql.NullString
+		if err := s.db.QueryRow(`SELECT script FROM jobs WHERE id = ?`, id).Scan(&script); err != nil {
+			t.Fatal(err)
+		}
+		if script.Valid {
+			t.Errorf("%s: script column still holds %q", id, script.String)
+		}
+	}
+}
+
+// Decision 103: audio is stored resolved, like subtitles, and a row written
+// before the column reads as on (it always had narration).
+func TestQueue_audioRoundTrips(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	for id, audio := range map[string]bool{"on": true, "off": false} {
+		if _, err := s.Insert(ctx, jobs.NewJob{ID: id, ScriptPath: "demos/a.yaml", Script: []byte("x"), DemoName: "a", Languages: []string{"en"}, Audio: audio}); err != nil {
+			t.Fatal(err)
+		}
+		if j, err := s.Get(ctx, id); err != nil || j.Audio != audio {
+			t.Errorf("%s: Audio = %v, %v; want %v", id, j.Audio, err, audio)
+		}
+	}
+}
+
+func TestOpen_addsAudioColumnToAnOldDatabase(t *testing.T) { // decision 103
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`CREATE TABLE jobs (
+  id TEXT PRIMARY KEY, script_path TEXT NOT NULL, demo_name TEXT NOT NULL, languages TEXT NOT NULL,
+  subtitles INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed')),
+  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, outputs_json TEXT, error_json TEXT, script TEXT);
+INSERT INTO jobs (id, script_path, demo_name, languages, status, created_at, script)
+  VALUES ('old', 'demos/a.yaml', 'a', '["en"]', 'queued', '2026-10-03T10:15:00.000000000Z', 'name: a');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, func() time.Time { return instant })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if j, err := s.Get(context.Background(), "old"); err != nil || !j.Audio {
+		t.Errorf("old row = %+v, %v; want Audio true (it was narrated)", j, err)
 	}
 }

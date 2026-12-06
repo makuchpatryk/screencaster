@@ -1,8 +1,11 @@
 package explorer
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
 	"strings"
 	"testing"
 	"time"
@@ -73,15 +76,15 @@ func TestAnnotate_countErrorPropagates(t *testing.T) {
 	}
 }
 
-func TestTruncate_cutsAtLineBoundary(t *testing.T) {
+func TestSnapshot_isCutAtALineBoundaryAtMaxSnapshot(t *testing.T) {
 	line := strings.Repeat("x", 99) + "\n"
 	long := strings.Repeat(line, MaxSnapshot/100+10)
-	got, truncated := truncate(long)
+	got, truncated := executor.Cut(long, MaxSnapshot)
 	if !truncated || len(got) > MaxSnapshot || !strings.HasSuffix(got, "x") {
-		t.Errorf("truncate() len=%d truncated=%v, want cut under %d at a line end", len(got), truncated, MaxSnapshot)
+		t.Errorf("Cut() len=%d truncated=%v, want cut under %d at a line end", len(got), truncated, MaxSnapshot)
 	}
-	if got, truncated := truncate("short"); got != "short" || truncated {
-		t.Errorf("truncate(short) = %q, %v", got, truncated)
+	if got, truncated := executor.Cut("short", MaxSnapshot); got != "short" || truncated {
+		t.Errorf("Cut(short) = %q, %v", got, truncated)
 	}
 }
 
@@ -90,6 +93,11 @@ type fakeSession struct {
 	calls  []string
 	failOn string
 	aborts int
+	// text and png are what the page shows; the counters say whether the
+	// explorer asked for them.
+	text                 string
+	png                  []byte
+	textCalls, shotCalls int
 }
 
 func (f *fakeSession) rec(s string) error {
@@ -112,6 +120,8 @@ func (f *fakeSession) MoveTo(s string, _ int) error            { return f.rec("m
 func (f *fakeSession) Start() error                            { return nil }
 func (f *fakeSession) Abort()                                  { f.aborts++ }
 func (f *fakeSession) AriaSnapshot() (string, error)           { return `- button "New project"`, nil }
+func (f *fakeSession) VisibleText() (string, error)            { f.textCalls++; return f.text, nil }
+func (f *fakeSession) ViewportPNG() ([]byte, error)            { f.shotCalls++; return f.png, nil }
 func (f *fakeSession) Count(string) (int, error)               { return 1, nil }
 func (f *fakeSession) Title() (string, error)                  { return "Projects", nil }
 func (f *fakeSession) URL() string                             { return "http://app/projects" }
@@ -163,3 +173,68 @@ func TestExplore_launchFailure(t *testing.T) {
 }
 
 var _ executor.Page = (*fakeSession)(nil)
+
+// Decision 100: the call's basic auth and headers reach the browser launch.
+func TestExplore_httpAuthReachesTheLaunch(t *testing.T) {
+	var got LaunchOptions
+	e := Explorer{Launch: func(_ context.Context, o LaunchOptions) (Session, error) { got = o; return &fakeSession{}, nil }}
+	auth := &script.HTTPAuth{Headers: map[string]string{"X-Token": "t"}}
+	if _, err := e.Explore(context.Background(), Input{URL: "http://app/", HTTP: auth}); err != nil {
+		t.Fatal(err)
+	}
+	if got.HTTP != auth {
+		t.Errorf("launch options = %+v, want the auth", got)
+	}
+}
+
+// Decision 102: the flags are off by default and cost nothing then.
+func TestExplore_flagsOffAskTheBrowserForNeitherTextNorScreenshot(t *testing.T) {
+	f := &fakeSession{text: "hello", png: []byte("x")}
+	out, err := explorerWith(f).Explore(context.Background(), Input{URL: "http://app/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.textCalls != 0 || f.shotCalls != 0 || out.Text != "" || out.PNG != nil || out.TextTruncated || out.ScreenshotOmitted {
+		t.Errorf("out = %+v, text calls %d, shot calls %d", out, f.textCalls, f.shotCalls)
+	}
+}
+
+func TestExplore_textReturnsTheVisibleTextAndCutsItAtMaxText(t *testing.T) {
+	f := &fakeSession{text: "Done.\n$ "}
+	out, err := explorerWith(f).Explore(context.Background(), Input{URL: "http://app/", Text: true})
+	if err != nil || out.Text != "Done.\n$ " || out.TextTruncated {
+		t.Fatalf("out = %+v, %v", out, err)
+	}
+	f = &fakeSession{text: strings.Repeat("a line\n", MaxText/5)}
+	out, err = explorerWith(f).Explore(context.Background(), Input{URL: "http://app/", Text: true})
+	if err != nil || !out.TextTruncated || len(out.Text) > MaxText || out.Truncated {
+		t.Errorf("long text: len %d truncated %v snapshotTruncated %v, %v", len(out.Text), out.TextTruncated, out.Truncated, err)
+	}
+}
+
+func TestExplore_screenshotReturnsAThumbnail(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 1200, 800))
+	var b bytes.Buffer
+	if err := png.Encode(&b, src); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSession{png: b.Bytes()}
+	out, err := explorerWith(f).Explore(context.Background(), Input{URL: "http://app/", Screenshot: true})
+	if err != nil || out.ScreenshotOmitted {
+		t.Fatalf("out omitted=%v, %v", out.ScreenshotOmitted, err)
+	}
+	if cfg, err := png.DecodeConfig(bytes.NewReader(out.PNG)); err != nil || cfg.Width != MaxShotWidth {
+		t.Errorf("screenshot = %+v, %v; want %d px wide", cfg, err, MaxShotWidth)
+	}
+}
+
+// After a failed action the page's text is still returned with the snapshot.
+func TestExplore_failedActionStillReturnsTheText(t *testing.T) {
+	f := &fakeSession{failOn: "click #a", text: "Error: boom"}
+	out, err := explorerWith(f).Explore(context.Background(), Input{
+		URL: "http://app/", Text: true, Actions: []script.Step{{Action: script.Click{Selector: "#a"}}},
+	})
+	if err == nil || out.Text != "Error: boom" {
+		t.Errorf("out.Text = %q, err = %v", out.Text, err)
+	}
+}

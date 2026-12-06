@@ -112,6 +112,7 @@ func run() error {
 		NewID:       uuid.NewString,
 		HostAddress: hostAddress,
 		Reach:       wire.Reach(hostAddress),
+		Derive:      wire.Derive(osfs.FS{}, wd, state),
 	}, version)
 	err = srv.Run(ctx, &mcp.StdioTransport{})
 
@@ -136,6 +137,9 @@ func renderJob(wd string, eng tts.Engine) jobs.RenderFunc {
 			// re-render, exactly as job.Languages already does (FR-021). A
 			// screenshots job stores false, which Prepare accepts (decision 90).
 			Subtitles: &job.Subtitles,
+			// The same replay for audio (decision 103); a screenshots job
+			// stores true, which its Prepare ignores.
+			Audio: &job.Audio,
 			// slog goes to stderr; stdout stays protocol-only (ARCHITECTURE §12).
 			Log: func(msg string) { slog.Info(msg, "job", job.ID) },
 		})

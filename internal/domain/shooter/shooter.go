@@ -31,6 +31,7 @@ type Session interface {
 // cursor overlay.
 type LaunchOptions struct {
 	StorageState *script.StorageState
+	HTTP         *script.HTTPAuth
 }
 
 // Input is one screenshots run. OnStep, when set, is called with the 0-based
@@ -39,6 +40,7 @@ type Input struct {
 	Steps        []script.Step
 	Dir          string               // PNGs are written here, named by ShotName
 	StorageState *script.StorageState // nil: logged-out session
+	HTTP         *script.HTTPAuth     // nil: no basic auth, no extra headers (decision 100)
 	OnStep       func(i int)
 }
 
@@ -53,7 +55,7 @@ type Shooter struct {
 // *failure.Failure is returned. If ctx ends, ctx.Err() is returned. The
 // caller removes in.Dir.
 func (s Shooter) Shoot(ctx context.Context, in Input) ([]string, error) {
-	sess, err := s.Launch(ctx, LaunchOptions{StorageState: in.StorageState})
+	sess, err := s.Launch(ctx, LaunchOptions{StorageState: in.StorageState, HTTP: in.HTTP})
 	if err != nil {
 		return nil, fmt.Errorf("launch browser: %w", err)
 	}

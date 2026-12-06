@@ -1,0 +1,7 @@
+name: demo
+type: screenshots
+steps:
+  - goto: http://host.docker.internal:3000/
+  - wait: 5000
+    skip: true
+  - screenshot: true

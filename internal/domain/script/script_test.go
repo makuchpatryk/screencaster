@@ -791,7 +791,7 @@ func TestParseSteps_appliesTheScriptRules(t *testing.T) {
 
 // explore_page's storageState goes through the script's own schema (decision
 // 96), so the cookie rule is the one the script gets (FR-017).
-func TestParseStorageState_appliesTheScriptRules(t *testing.T) {
+func TestParseAuth_storageStateAppliesTheScriptRules(t *testing.T) {
 	tests := []struct {
 		name    string
 		raw     string
@@ -807,16 +807,16 @@ func TestParseStorageState_appliesTheScriptRules(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ss, err := ParseStorageState(json.RawMessage(tt.raw))
+			ss, _, err := ParseAuth(json.RawMessage(tt.raw), nil, nil)
 			if tt.wantPtr == "" {
 				if err != nil || ss == nil {
-					t.Fatalf("ParseStorageState() = %v, %v, want a value", ss, err)
+					t.Fatalf("ParseAuth() = %v, %v, want a value", ss, err)
 				}
 				return
 			}
 			var ve failure.ValidationErrors
 			if !errors.As(err, &ve) {
-				t.Fatalf("ParseStorageState() = %v, want ValidationErrors", err)
+				t.Fatalf("ParseAuth() = %v, want ValidationErrors", err)
 			}
 			if ve[0].Pointer != tt.wantPtr {
 				t.Errorf("first pointer = %q, want %q", ve[0].Pointer, tt.wantPtr)
@@ -825,8 +825,8 @@ func TestParseStorageState_appliesTheScriptRules(t *testing.T) {
 	}
 }
 
-func TestParseStorageState_decodesTheCookie(t *testing.T) {
-	ss, err := ParseStorageState(json.RawMessage(`{"cookies": [{"name": "s", "value": "1", "url": "http://x/", "httpOnly": true}]}`))
+func TestParseAuth_decodesTheCookie(t *testing.T) {
+	ss, _, err := ParseAuth(json.RawMessage(`{"cookies": [{"name": "s", "value": "1", "url": "http://x/", "httpOnly": true}]}`), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

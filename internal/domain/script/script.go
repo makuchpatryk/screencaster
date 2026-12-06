@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,17 +40,25 @@ const (
 
 // Script is a parsed demo script.
 type Script struct {
-	Name         string            `json:"name"`
-	Type         string            `json:"type"` // "" means video; see Kind
-	StorageState *StorageState     `json:"storageState"`
-	OutputDir    string            `json:"outputDir"`
-	Languages    []string          `json:"languages"`
-	Voices       map[string]string `json:"voices"`
-	Meta         *Meta             `json:"meta"`
-	Intro        *Bookend          `json:"intro"`
-	Outro        *Bookend          `json:"outro"`
-	Subtitles    *Subtitles        `json:"subtitles"`
-	Steps        []Step            `json:"steps"`
+	Name         string        `json:"name"`
+	Type         string        `json:"type"` // "" means video; see Kind
+	StorageState *StorageState `json:"storageState"`
+	// HTTPCredentials and ExtraHTTPHeaders are secrets like StorageState: the
+	// script stays out of git, and no message built from them names a value
+	// (decision 100).
+	HTTPCredentials  *HTTPCredentials  `json:"httpCredentials"`
+	ExtraHTTPHeaders map[string]string `json:"extraHTTPHeaders"`
+	OutputDir        string            `json:"outputDir"`
+	Languages        []string          `json:"languages"`
+	Voices           map[string]string `json:"voices"`
+	Meta             *Meta             `json:"meta"`
+	Intro            *Bookend          `json:"intro"`
+	Outro            *Bookend          `json:"outro"`
+	Subtitles        *Subtitles        `json:"subtitles"`
+	// Audio is false for a silent video; nil and true are the same (on). A
+	// pointer, so an omitted key is not a false (decision 103).
+	Audio *bool  `json:"audio"`
+	Steps []Step `json:"steps"`
 }
 
 // The script types. A screenshots script writes PNGs at its screenshot steps
@@ -61,6 +70,10 @@ const (
 
 // Kind returns the script type with the default applied.
 func (s Script) Kind() string { return cmp.Or(s.Type, TypeVideo) }
+
+// AudioOn reports whether the video has narration and an audio track: true
+// unless the script says `audio: false`.
+func (s Script) AudioOn() bool { return s.Audio == nil || *s.Audio }
 
 // DefaultCardMs is how long a start or end card is shown unless the script
 // says otherwise (ARCHITECTURE §5, decision 63).
@@ -76,6 +89,18 @@ const DefaultCardMs = 3000
 const (
 	MaxWaitMs      = 300000
 	MaxTotalWaitMs = 900000
+)
+
+// The page waits `wait: {text}` and `wait: {idle}` (decision 101). A page wait
+// is bounded by its own timeout, not by ActionTimeout: DefaultPageWaitMs is the
+// BR-004 bound, so one with no timeout is as strict as `wait: <selector>`, and
+// MaxPageWaitMs is the largest one allowed (the schema's maxima are held equal
+// to it by a test). MinIdleMs is one probe interval: a shorter quiet time
+// cannot be observed.
+const (
+	DefaultPageWaitMs = 30000
+	MaxPageWaitMs     = 300000
+	MinIdleMs         = 200
 )
 
 // Bookend is the start or end card. A nil *Bookend in Script means the key was
@@ -223,7 +248,7 @@ func Parse(data []byte) (Script, error) {
 
 	jsonData, err := yaml.YAMLToJSON(data)
 	if err != nil {
-		return Script{}, failure.ValidationErrors{{Message: "invalid YAML: " + err.Error()}}
+		return Script{}, failure.ValidationErrors{{Message: "invalid YAML: " + firstLine(err.Error())}}
 	}
 	if hint := baseURLRemoved(jsonData); hint != nil {
 		return Script{}, hint
@@ -249,11 +274,21 @@ func Parse(data []byte) (Script, error) {
 	// so do the key names and the explicit-wait total (decisions 91, 92).
 	errs := append(gotoErrors(s), checkType(s)...)
 	errs = append(errs, pressErrors(s)...)
+	errs = append(errs, waitShapeErrors(s)...)
 	errs = append(errs, waitErrors(s)...)
+	errs = append(errs, authErrors(s)...)
 	if len(errs) > 0 {
 		return Script{}, errs
 	}
 	return s, nil
+}
+
+// firstLine is the part of a YAML error that names the line, column and fault.
+// goccy/go-yaml follows it with the source lines around the fault, which would
+// echo a password or token written next to a typo (decision 100).
+func firstLine(msg string) string {
+	first, _, _ := strings.Cut(msg, "\n")
+	return first
 }
 
 // gotoErrors reports every goto whose URL is not absolute http(s) (BR-010).
@@ -270,18 +305,45 @@ func gotoErrors(s Script) failure.ValidationErrors {
 	return errs
 }
 
+// waitShapeErrors reports the page waits that cannot work: a blank text, and an
+// idle time longer than its timeout, which could never settle.
+func waitShapeErrors(s Script) failure.ValidationErrors {
+	var errs failure.ValidationErrors
+	for i, st := range s.Steps {
+		pointer := fmt.Sprintf("/steps/%d/wait", i)
+		switch w := st.Action.(type) {
+		case WaitText:
+			if strings.TrimSpace(w.Text) == "" {
+				errs = append(errs, failure.ValidationError{Pointer: pointer, Message: "wait text must not be blank"})
+			}
+		case WaitIdle:
+			if w.Quiet > w.Timeout {
+				errs = append(errs, failure.ValidationError{Pointer: pointer, Message: fmt.Sprintf(
+					"wait idle %d ms is longer than its timeout %d ms: it could never settle", w.Quiet.Milliseconds(), w.Timeout.Milliseconds())})
+			}
+		}
+	}
+	return errs
+}
+
 // waitErrors reports the step where the explicit waits (`wait: <ms>`) of a
 // script first add up to more than MaxTotalWaitMs, once, so a script with many
 // long sleeps fails before any work (decision 92). `wait: <selector>` is not
-// counted.
+// counted. A text or idle wait counts at its timeout, its worst case: it holds
+// the queue (BR-008) as long as a sleep would (decision 101).
 func waitErrors(s Script) failure.ValidationErrors {
 	var total time.Duration
 	for i, st := range s.Steps {
-		p, ok := st.Action.(Pause)
-		if !ok {
+		switch a := st.Action.(type) {
+		case Pause:
+			total += a.D
+		case WaitText:
+			total += a.Timeout
+		case WaitIdle:
+			total += a.Timeout
+		default:
 			continue
 		}
-		total += p.D
 		if total.Milliseconds() > MaxTotalWaitMs {
 			return failure.ValidationErrors{{
 				Pointer: fmt.Sprintf("/steps/%d/wait", i),
@@ -314,6 +376,12 @@ func checkType(s Script) failure.ValidationErrors {
 		return errs
 	}
 
+	// There is no video to cut a wait out of (decision 104).
+	for i, st := range s.Steps {
+		if st.Skip {
+			add(fmt.Sprintf("/steps/%d/skip", i), "skip is not used by a screenshots script")
+		}
+	}
 	for _, f := range []struct {
 		name string
 		set  bool
@@ -365,27 +433,6 @@ func ParseSteps(raw []json.RawMessage) ([]Step, error) {
 	return s.Steps, nil
 }
 
-// ParseStorageState checks a loose storageState (explore_page input) against
-// the script's own rules, the schema's cookie and origin checks included, and
-// decodes it. Pointers read /storageState/... like a script's.
-func ParseStorageState(raw json.RawMessage) (*StorageState, error) {
-	// A placeholder name and one goto satisfy the script's required fields;
-	// only the storageState is being checked (as in ParseSteps).
-	data, err := json.Marshal(struct {
-		Name         string           `json:"name"`
-		StorageState json.RawMessage  `json:"storageState"`
-		Steps        []map[string]any `json:"steps"`
-	}{"explore", raw, []map[string]any{{"goto": "http://explore.invalid/"}}})
-	if err != nil {
-		return nil, fmt.Errorf("encode storageState: %w", err)
-	}
-	s, err := Parse(data)
-	if err != nil {
-		return nil, err
-	}
-	return s.StorageState, nil
-}
-
 // baseURLRemovedHint is the one message a script with a top-level baseUrl
 // gets, with no schema errors beside it (decision 78).
 const baseURLRemovedHint = "baseUrl was removed: put the app's address into each goto URL, e.g. goto: http://172.17.0.1:3000/projects"
@@ -425,6 +472,9 @@ func oldStepForm(jsonData []byte) failure.ValidationErrors {
 	return nil
 }
 
+// skipShape is the message of a skip step with a key besides wait and skip.
+const skipShape = "a skip step is `wait: <ms>` and `skip: true` and nothing else: no narration, no subtitles"
+
 // oneAction replaces the schema's property-count message on a step, the only
 // object the schema counts properties of (decision 70).
 const oneAction = "a step needs exactly one action: goto, click, fill, select, press, hover, scroll, wait or screenshot"
@@ -444,7 +494,14 @@ func schemaErrors(ve *jsonschema.ValidationError) failure.ValidationErrors {
 			l := leaf{ValidationError: failure.ValidationError{Pointer: u.InstanceLocation, Message: u.Error.String()}}
 			switch u.Error.Kind.(type) {
 			case *kind.MinProperties, *kind.MaxProperties:
-				l.count, l.Message = true, oneAction
+				// Only a step counts its keys; extraHTTPHeaders keeps the
+				// library's own message.
+				if strings.HasPrefix(u.InstanceLocation, "/steps/") {
+					l.count, l.Message = true, oneAction
+					if strings.HasSuffix(u.KeywordLocation, "/$ref/then/maxProperties") || strings.HasSuffix(u.KeywordLocation, "/$ref/then/minProperties") {
+						l.Message = skipShape // the schema's skip branch, not the action count
+					}
+				}
 			case *kind.AdditionalProperties:
 				l.unknown = true
 			}

@@ -41,6 +41,7 @@ type RecordRequest struct {
 	Lang         string
 	Dir          string               // video output directory
 	StorageState *script.StorageState // nil: logged-out session
+	HTTP         *script.HTTPAuth     // nil: no basic auth, no extra headers (decision 100)
 	StartImage   string
 	OnStep       func(i int)
 }
@@ -50,7 +51,14 @@ type RecordRequest struct {
 type Recording struct {
 	Video   string
 	Offsets []time.Duration
+	// Cuts are the stretches a `skip` wait dropped from the recording, in
+	// recording time; Offsets already account for them (decision 104).
+	Cuts []Cut
 }
+
+// Cut is a stretch of the recording to drop (repeats domain/recorder.Cut on
+// purpose, ARCHITECTURE §3).
+type Cut struct{ Start, End time.Duration }
 
 // Recorder records one language. A step failure comes back as
 // *failure.Failure with Lang set; a cancelled ctx as ctx.Err().
@@ -84,6 +92,8 @@ type SubsTrack struct {
 // subtitle track. Out must not exist yet.
 type AssembleRequest struct {
 	Video          string
+	Cuts           []Cut // frames to drop from the recording
+	NoAudio        bool  // a silent video: no audio stream at all (decision 103)
 	Clips          []Clip
 	Intro, Outro   *Still
 	Subs           *SubsTrack
@@ -125,6 +135,7 @@ type ShootRequest struct {
 	Steps        []script.Step
 	Dir          string               // PNGs are written here
 	StorageState *script.StorageState // nil: logged-out session
+	HTTP         *script.HTTPAuth     // nil: no basic auth, no extra headers (decision 100)
 	OnStep       func(i int)
 }
 
@@ -197,8 +208,12 @@ func Render(ctx context.Context, d Deps, req Request) (_ []Output, err error) {
 		rep.logf("render start: %s name=%s type=screenshots steps=%d output=%s",
 			req.ScriptPath, plan.Script.Name, len(plan.Script.Steps), plan.OutputDir)
 	} else {
-		rep.logf("render start: %s name=%s languages=%s voices=%s steps=%d output=%s",
-			req.ScriptPath, plan.Script.Name, strings.Join(plan.Languages, ","), voiceNames(plan), len(plan.Script.Steps), plan.OutputDir)
+		voiceInfo := "voices=" + voiceNames(plan)
+		if !plan.Audio {
+			voiceInfo = "audio=off"
+		}
+		rep.logf("render start: %s name=%s languages=%s %s steps=%d output=%s",
+			req.ScriptPath, plan.Script.Name, strings.Join(plan.Languages, ","), voiceInfo, len(plan.Script.Steps), plan.OutputDir)
 	}
 	defer func() {
 		if err != nil {
@@ -250,7 +265,7 @@ func renderShots(ctx context.Context, d Deps, plan Plan, workDir, runDir string,
 	}
 
 	steps := plan.Script.Steps
-	in := ShootRequest{Steps: steps, Dir: shotDir, StorageState: plan.Script.StorageState}
+	in := ShootRequest{Steps: steps, Dir: shotDir, StorageState: plan.Script.StorageState, HTTP: plan.Script.HTTPAuth()}
 	if rep.progress != nil {
 		in.OnStep = func(i int) { rep.progress("", i+1, len(steps), steps[i].Action.Name(), steps[i].Action.Target()) }
 	}
@@ -305,15 +320,23 @@ func renderLanguage(ctx context.Context, d Deps, plan Plan, lang, dir string, re
 
 	steps := plan.Script.Steps
 	t := d.Now()
-	nar, err := synthesizeAll(ctx, d, plan.Voices[lang], lang, steps, clipDir, ttsWorkers)
+	var nar narration
+	var err error
+	if plan.Audio {
+		nar, err = synthesizeAll(ctx, d, plan.Voices[lang], lang, steps, clipDir, ttsWorkers)
+	}
 	if err != nil {
 		return Output{}, err
 	}
 	durations, clipPaths := nar.durations, nar.paths
 	// The synthesis time is the sum over clips: against the wall time it shows
 	// what the pool saved (decision 71).
-	rep.logf("[%s] narration: %d clips in %s (%d at a time, %s of synthesis)",
-		lang, len(clipPaths), rep.since(t), ttsWorkers, round(nar.work))
+	if plan.Audio {
+		rep.logf("[%s] narration: %d clips in %s (%d at a time, %s of synthesis)",
+			lang, len(clipPaths), rep.since(t), ttsWorkers, round(nar.work))
+	} else {
+		rep.logf("[%s] narration: off (audio false)", lang)
+	}
 
 	intro, outro, err := buildCards(ctx, d, plan, lang, cardDir, rep)
 	if err != nil {
@@ -326,6 +349,7 @@ func renderLanguage(ctx context.Context, d Deps, plan Plan, lang, dir string, re
 		Lang:         lang,
 		Dir:          videoDir,
 		StorageState: plan.Script.StorageState,
+		HTTP:         plan.Script.HTTPAuth(),
 	}
 	if intro != nil {
 		in.StartImage = intro.Path // the picture carries on until the first page paints
@@ -343,7 +367,7 @@ func renderLanguage(ctx context.Context, d Deps, plan Plan, lang, dir string, re
 
 	// Offsets are clip placements, relative to the recording; the assembler adds
 	// the intro.
-	asm := AssembleRequest{Video: rec.Video, Intro: intro, Outro: outro, Out: filepath.Join(dir, "out.mp4")}
+	asm := AssembleRequest{Video: rec.Video, Cuts: rec.Cuts, NoAudio: !plan.Audio, Intro: intro, Outro: outro, Out: filepath.Join(dir, "out.mp4")}
 	for i := range steps { // step order keeps the ffmpeg inputs stable
 		if p, ok := clipPaths[i]; ok {
 			asm.Clips = append(asm.Clips, Clip{Path: p, Offset: rec.Offsets[i]})

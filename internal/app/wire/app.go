@@ -7,16 +7,19 @@ package wire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
 
 	"screencaster/internal/adapters/assembler"
 	"screencaster/internal/adapters/browser"
+	"screencaster/internal/adapters/lock"
 	"screencaster/internal/adapters/osfs"
 	reachclient "screencaster/internal/adapters/reach"
 	"screencaster/internal/adapters/tts"
 	"screencaster/internal/adapters/tts/piper"
+	"screencaster/internal/app/derive"
 	"screencaster/internal/app/explorer"
 	"screencaster/internal/app/reach"
 	"screencaster/internal/app/renderer"
@@ -78,6 +81,30 @@ func NewDeps(eng tts.Engine, runID func() string) (renderer.Deps, error) {
 	}, nil
 }
 
+// Derive returns the mp4_to_gif and contact_sheet logic over ffmpeg, the real
+// file system and the render lock (FR-027, FR-028). state is the project's
+// .screencaster folder: the lock and the temp folder live in it. A call takes
+// the lock without waiting, so it never holds the MCP call for a whole render.
+func Derive(files renderer.Files, workDir, state string) derive.Service {
+	lockPath := filepath.Join(state, "render.lock")
+	return derive.Service{
+		WorkDir: workDir,
+		TmpDir:  filepath.Join(state, "tmp", "derive"),
+		Files:   files,
+		Enc:     derivePort{ffmpeg: assembler.FFmpeg{Bin: ffmpegBin, Probe: ffprobeBin}},
+		Lock: func() (func(), error) {
+			l, err := lock.TryAcquire(lockPath)
+			if errors.Is(err, lock.ErrHeld) {
+				return nil, derive.ErrBusy
+			}
+			if err != nil {
+				return nil, err
+			}
+			return func() { _ = l.Release() }, nil
+		},
+	}
+}
+
 // Explorer returns the explore_page logic over a plain, unrecorded browser
 // (FR-017).
 func Explorer() explorer.Explorer {
@@ -96,6 +123,7 @@ func Reach(hostAddress string) reach.Checker {
 func launchRecording(ctx context.Context, o recorder.LaunchOptions) (recorder.Session, error) {
 	s, err := launcher().Launch(ctx, browser.Options{
 		StorageState: o.StorageState,
+		HTTP:         o.HTTP,
 		VideoDir:     o.VideoDir,
 		StartImage:   o.StartImage,
 		Marker:       true, // the recorder aligns on it (decision 69)
@@ -110,7 +138,7 @@ func launchRecording(ctx context.Context, o recorder.LaunchOptions) (recorder.Se
 // launchShots opens an unrecorded session with no cursor overlay: a screenshots
 // run has no video to show one in (decision 75).
 func launchShots(ctx context.Context, o shooter.LaunchOptions) (shooter.Session, error) {
-	s, err := launcher().Launch(ctx, browser.Options{StorageState: o.StorageState})
+	s, err := launcher().Launch(ctx, browser.Options{StorageState: o.StorageState, HTTP: o.HTTP})
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +147,7 @@ func launchShots(ctx context.Context, o shooter.LaunchOptions) (shooter.Session,
 
 // launchExploration opens a plain, unrecorded session (FR-017).
 func launchExploration(ctx context.Context, o explorer.LaunchOptions) (explorer.Session, error) {
-	s, err := launcher().Launch(ctx, browser.Options{StorageState: o.StorageState})
+	s, err := launcher().Launch(ctx, browser.Options{StorageState: o.StorageState, HTTP: o.HTTP})
 	if err != nil {
 		return nil, err
 	}

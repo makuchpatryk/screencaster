@@ -66,6 +66,9 @@ func (f *fakeSession) ScrollIntoView(sel string) error           { return f.act(
 func (f *fakeSession) ScrollTo(int) error                        { return f.act("") }
 func (f *fakeSession) WaitVisible(sel string) error              { return f.act(sel) }
 func (f *fakeSession) MoveTo(string, int) error                  { return nil }
+func (f *fakeSession) VisibleText() (string, error)              { return "", nil }
+func (f *fakeSession) ViewportPNG() ([]byte, error)              { return nil, nil }
+func (f *fakeSession) AriaSnapshot() (string, error)             { return "", nil }
 func (f *fakeSession) Fill(sel, _ string, _ time.Duration) error { return f.act(sel) }
 
 func newRecorder(sess *fakeSession) Recorder {
@@ -272,6 +275,22 @@ func TestRecord_launchGetsContextSettings(t *testing.T) { // FR-004
 	want := LaunchOptions{VideoDir: "/tmp/run/en", StorageState: state, StartImage: "/tmp/run/intro.png"}
 	if got != want {
 		t.Errorf("launch options = %+v, want %+v", got, want)
+	}
+}
+
+// Decision 100: the script's basic auth and headers reach the browser launch.
+func TestRecord_httpAuthReachesTheLaunch(t *testing.T) {
+	clk := &clock{t: time.Unix(1000, 0)}
+	sess := &fakeSession{clk: clk}
+	var got LaunchOptions
+	r := newRecorder(sess)
+	r.Launch = func(_ context.Context, o LaunchOptions) (Session, error) { got = o; return sess, nil }
+	auth := &script.HTTPAuth{Headers: map[string]string{"X-Token": "t"}}
+	if _, err := r.Record(context.Background(), Input{Steps: []script.Step{click("#a")}, Lang: "en", Dir: "/d", HTTP: auth}); err != nil {
+		t.Fatal(err)
+	}
+	if got.HTTP != auth {
+		t.Errorf("launch options = %+v, want the auth", got)
 	}
 }
 

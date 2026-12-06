@@ -1,6 +1,6 @@
 # screencaster — PRD
 
-**Version:** 1.6 | **Date:** 2026-12-05 | **Status:** Ready for implementation
+**Version:** 1.11 | **Date:** 2026-12-06 | **Status:** Ready for implementation
 
 **Related docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [CODE_QUALITY.md](CODE_QUALITY.md)
 
@@ -38,7 +38,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 - **Exceptions:** None.
 
 ### BR-002: Language selection
-- **Rule:** A render must produce one MP4 per selected language. English (`en`) is the default; any other language is rendered only when explicitly selected. A language is supported when a Piper voice for it is installed (EN and PL voices are built in; others are added per FR-016). The selection is, in priority order: the render-time override (CLI `--lang`, MCP `languages` parameter), then the script's `languages` field, then `["en"]`. Every narrated step must have narration text for every selected language.
+- **Rule:** A render must produce one MP4 per selected language. English (`en`) is the default; any other language is rendered only when explicitly selected. A language is supported when a Piper voice for it is installed (EN and PL voices are built in; others are added per FR-016). The selection is, in priority order: the render-time override (CLI `--lang`, MCP `languages` parameter), then the script's `languages` field, then `["en"]`. Every narrated step must have narration text for every selected language (unless the script is silent, `audio: false`, decision 103: then narration is ignored and no voice is needed).
 - **Applies to:** Scripts, renders.
 - **Exceptions:** None.
 
@@ -50,7 +50,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 ### BR-004: Abort on step failure
 - **Rule:** If any step's page action, or a `wait: <selector>`, does not complete within 30 seconds (e.g. selector not found), the whole job must abort immediately. No MP4 may be written for any language, and the failure must report the step index (1-based), the action, the selector/URL and the underlying error message.
 - **Applies to:** Every render.
-- **Exceptions:** A declared sleep, `wait: <ms>`, is not a page action: its own value (1–300000 ms) and the per-script cap on explicit waits (900000 ms, FR-002, decision 92) bound it, not the 30 s timeout.
+- **Exceptions:** A page wait, `wait: {text}` or `wait: {idle}` (FR-002), is bounded by its own `timeout` (default 30 s, at most 300 s) and fails the job when it passes, like `wait: <selector>`; it takes the place of the 30 s timeout, not of the abort (decision 101). A declared sleep, `wait: <ms>`, is not a page action: its own value (1–300000 ms) and the per-script cap on explicit waits (900000 ms, FR-002, decision 92) bound it, not the 30 s timeout.
 
 ### BR-005: No review gate on the output
 - **Rule:** A successfully rendered MP4 is final. The only approval is the storyboard of a guided creation (BP-004), kept in the plan file `specs/<name>.md` (FR-023) and given before the first render; the script (YAML) is never submitted for approval. The developer reviews by watching the video and requests changes via chat.
@@ -78,7 +78,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 - **Exceptions:** None.
 
 ### BR-010: Self-contained demo file
-- **Rule:** A demo is one self-contained YAML file. Its steps must use URL paths relative to the script's own `baseUrl`. Authentication must come only from the Playwright storage state in the script's optional inline `storageState`. Scripts must not contain login steps. Retargeting a demo at another environment means editing its `baseUrl`.
+- **Rule:** A demo is one self-contained YAML file. Every `goto` is an absolute URL (decision 78). Authentication must come only from the script's optional inline secrets: `storageState` (Playwright's cookies and localStorage), `httpCredentials` (HTTP basic authentication for one origin) and `extraHTTPHeaders` (headers sent with every request) (decision 100). Scripts must not contain login steps. Retargeting a demo at another environment means editing its `goto` URLs.
 - **Applies to:** Scripts.
 - **Exceptions:** A `goto` step with an absolute URL (`http://` or `https://`) is used as-is.
 
@@ -96,7 +96,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 4. Claude Code calls `render_video` with the script path (optionally `languages`) and receives a job ID, or a validation error to fix and retry.
 5. Claude Code polls `get_render_status` until the status is `succeeded` or `failed`.
 6. On `succeeded`, Claude Code reports the MP4 path(s). On `failed`, it reports the failing step, fixes the YAML and re-submits.
-- **Statuses & allowed transitions:** `queued → running → succeeded`, `queued → running → failed`, `queued → failed` (interrupted), `running → failed` (interrupted).
+- **Statuses & allowed transitions:** `queued → running → succeeded`, `queued → running → failed`, `queued → failed` (interrupted), `running → failed` (interrupted), `queued → cancelled` and `running → cancelled` (`cancel_render`, FR-026).
 - **Exceptions:** Container stops mid-job → BR-009.
 - **Related rules:** BR-001…BR-010.
 
@@ -152,6 +152,7 @@ None identified by user.
 - Screenshots: a script with `type: screenshots` writes PNGs of the app (viewport, full page, one element or a clip, optionally annotated) instead of a video, and the MCP tool `take_screenshots` queues it (FR-020).
 - An optional soft `mov_text` subtitle track per video, one cue per narrated step, off unless set (FR-021).
 - Render log lines on stderr: start summary, one line per phase, end summary.
+- Two tools on a rendered MP4: `mp4_to_gif` makes an animated GIF for a README, and `contact_sheet` tiles frames into one small JPEG to check a render cheaply (FR-027, FR-028).
 
 ### 10.2 Post-MVP
 - Slides interleaved between browser segments (the start and end cards are MVP, decision 63).
@@ -161,7 +162,7 @@ None identified by user.
 ### 10.3 Out of Scope
 - A validation-only MCP tool or CLI command (`get_script_schema` returns the schema text only and validates nothing: FR-024, decision 96).
 - Login steps in scripts, sensitive-data masking.
-- Formats other than 16:9 1920×1080 MP4 (no vertical, no square), apart from the PNG screenshots of FR-020 (decision 72); no other image format, size or scale.
+- Formats other than 16:9 1920×1080 MP4 (no vertical, no square), apart from the PNG screenshots of FR-020 (decision 72), the GIF of `mp4_to_gif` and the JPEG of `contact_sheet` (decisions 105, 106); no animated WebP or APNG, no other image format, size or scale.
 - Multi-audio-track MP4s; languages without a Piper voice; automatic translation by the tool itself (Claude writes the narration text).
 - Cloud TTS providers, voice cloning, human voiceover.
 - Subtitle burn-in, sidecar `.srt`/`.ass` files, subtitle cue position/outline/bold, per-step subtitle text override (FR-021 is soft `mov_text` only).
@@ -175,9 +176,9 @@ None identified by user.
 1. Developer: "Make a demo of creating a project."
 2. Claude Code explores the app with `explore_page`, writes `demos/create-project.yaml`, and calls `render_video({ "script": "demos/create-project.yaml" })`.
 3. Server validates the script, inserts a job with status `queued`, and returns `{ "jobId": "<uuid>", "status": "queued", "position": <n> }`.
-4. Claude Code polls `get_render_status({ "jobId": "<uuid>" })`.
+4. Claude Code waits with `wait_for_render({ "jobId": "<uuid>" })` (FR-025) or polls `get_render_status({ "jobId": "<uuid>" })`; it can stop the job with `cancel_render({ "jobId": "<uuid>" })` (FR-026).
 5. Server returns `succeeded` with output paths and durations.
-- **Error states:** Script file missing or schema invalid → `render_video` returns an MCP tool error listing every validation error (JSON pointer + message), and no job is created. Step failure → status `failed` with the error details from BR-004. Unknown job ID → tool error `job not found: <id>`.
+- **Error states:** Script file missing or schema invalid → `render_video` returns an MCP tool error listing every validation error (JSON pointer + message), and no job is created. Step failure → status `failed` with the error details from BR-004. Unknown job ID → tool error `job not found: <id>`; `cancel_render` of a job that already succeeded or failed → tool error `job already finished: <status>`.
 - **Empty states:** `get_render_status` for a `queued` job returns `position` (1 = next to run).
 
 ### UF-002: CLI render
@@ -201,7 +202,7 @@ None identified by user.
    - length,
    - the app's address and, if it needs a login, the storage state (cookies and localStorage),
    - languages (EN selected; any language with an installed voice is optional) and a voice for each,
-   - audio (narration yes or no) and subtitles,
+   - audio (narration yes or no: no means `audio: false`) and subtitles,
    - start and end cards, and their picture (the developer's, or generated),
    - what to show and what to avoid.
 3. Developer answers each question, or replies "defaults" to accept the recommended answer for the rest.
@@ -218,9 +219,12 @@ None identified by user.
 - **Inputs / validation:** Top-level script fields:
   - `baseUrl` (string, required, absolute http/https URL; e.g. `http://host.docker.internal:3000`)
   - `storageState` (object, optional; Playwright's storage state: `cookies` and `origins` with `localStorage`, defined in the schema; omit for a fresh, logged-out session; it holds secrets, so the script stays out of git)
+  - `httpCredentials` (object, optional: `{ username, password, origin }`, all required, at most 256 characters; HTTP basic authentication, sent only to `origin` (`scheme://host[:port]`, http or https, no path or user info) when it asks for it; the username has no colon; it holds a secret, so the script stays out of git)
+  - `extraHTTPHeaders` (object, optional, 1–16 headers: name → value (1–4096 characters); added by the browser to every request of the page, to every host it loads from, third parties included (accepted risk, decision 100); names are HTTP tokens and not reserved (`host`, `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `te`, `trailer`, `proxy-authorization`, `proxy-connection`, `cookie`: cookies belong in `storageState`), no duplicates ignoring case, values without control characters or edge spaces; `Authorization` is allowed; it holds secrets, so the script stays out of git)
   - `outputDir` (string, optional, relative to the demo file's folder and inside the working dir, default `output`, so the videos of `demos/x.yaml` land in `demos/output/`; for a script in `.screencaster/<task>/schema/` the default is `../output`, so its videos land in `.screencaster/<task>/output/`, decision 88)
   - `intro`, `outro` (optional; omitted or `false` for no card, `true` or `{}` for the built-in card, or an object `{image?, title?, subtitle?, durationMs?}`; see FR-009). `image` is a path to a PNG or JPEG, relative to the demo file's folder and inside the working dir
   - `voices` (object, optional; keys are language codes, values are Piper voice names; built-in defaults: `en` → `en_US-ryan-high`, `pl` → `pl_PL-darkman-medium`)
+  - `audio` (boolean, optional, default `true`; `false` makes a silent video: no audio stream, no TTS, no voice check, no narration coverage rule, no subtitles; decision 103)
   - `subtitles` (optional; omitted or `false` for no soft subtitle track, `true` or `{}` for the built-in style, or an object `{font?, size?, color?, background?}`; see FR-021)
 - **Edge cases:** A voice not present in the image → validation error `voice not installed: <name>`. Only voices of selected languages are checked. A relative `baseUrl` → `/baseUrl: baseUrl must be an absolute http or https URL: <value>`. A `storageState` that is not an object of that shape (a path string, a cookie with neither `url` nor `domain` and `path`) → a schema validation error at `/storageState...`, reported together with the script and voice errors. An `outputDir` that resolves outside the working dir (`..` past it or an absolute path elsewhere) → `/outputDir: outputDir must stay inside the working directory: <value>`, because the script is written by an LLM; so is a script outside the working dir whose default `output` folder would be outside too. The same check follows a symlink: if `outputDir`, `intro`/`outro` `image`, or the screenshots folder resolves, through any in-path symlink, to somewhere outside the working directory, it is refused with the same message, before anything is written; a dangling symlink is refused the same way; a symlink that stays inside the working directory still works (security audit M3). An `intro` or `outro` `image` follows the same rule (`/intro/image: intro.image must stay inside the working directory: <value>`), must exist (`/intro/image: image not found: <absolute path>`) and must be a regular file with a `.png`, `.jpg` or `.jpeg` name whose first bytes are those of a PNG or JPEG (`/intro/image: image is not a PNG or JPEG: <absolute path>`); `image` together with `title` or `subtitle` and a `durationMs` outside 500–10000 are schema errors. All of it is checked before any browser or TTS work. If a `screencaster.yaml` exists in the working directory, the CLI prints `screencaster.yaml is ignored; move its fields into the demo script` to stderr on every render and the MCP server logs it once at startup.
 - **Acceptance criteria:**
@@ -249,9 +253,10 @@ None identified by user.
     - `fill: { selector, value }`, `select: { selector, value }` (an empty `value` clears a field)
     - `press: <key>`, or `press: { key, selector }` to press on an element. `key` is a Playwright key name, case-sensitive (`Enter`, `Tab`, `Escape`, `ArrowDown`, `PageUp`, `F5`, …), a combo joined with `+` (`Control+a`, `Shift+Tab`, `ControlOrMeta+a`), or one character. It is checked against a static list when the script is queued; an unknown name is an error at `/steps/<i>/press` with a hint when a near miss is known (`Down` → `ArrowDown`, `enter` → `Enter`) and is never auto-corrected (decision 91)
     - `scroll: <selector>` (into view), or `scroll: { y }` (window to `y` px, integer)
-    - `wait: <ms>` (integer 1–300000), or `wait: <selector>` (until visible, 30 s limit). The `<ms>` waits of one script add up to at most 900000 ms (15 min), the explicit-wait cap; the error names the step where the running sum first crosses it (`/steps/<i>/wait`, decision 92). Selector waits and page actions do not count toward it; total render time is the explicit waits plus page actions (up to 30 s each) plus TTS and assembly
+    - `wait: <ms>` (integer 1–300000), or `wait: <selector>` (until visible, 30 s limit), or one of two page waits (decision 101): `wait: { text, timeout? }` (until `text` is in the page's visible text: DOM `innerText`, whitespace-normalised, a case-sensitive substring; canvas has no text, so a terminal drawn on one needs `idle`) and `wait: { idle, timeout? }` (until the viewport has not changed for `idle` ms, 200–300000, by byte-comparing a viewport screenshot every 200 ms). `timeout` is 1–300000 ms, default 30000; `text` is 1–500 characters and not blank; `idle` is at most `timeout`; every rule is checked with a JSON pointer before a browser starts. A timeout fails the step with the visible text (text) or the accessibility snapshot (idle), each cut to 4000 characters. A page wait counts toward the 900000 ms cap at its `timeout`, below. The `<ms>` waits of one script add up to at most 900000 ms (15 min), the explicit-wait cap; the error names the step where the running sum first crosses it (`/steps/<i>/wait`, decision 92). Selector waits and page actions do not count toward it; total render time is the explicit waits plus page actions (up to 30 s each) plus TTS and assembly
     - `screenshot: true`, or `screenshot: { selector | fullPage | clip, annotate }` (screenshots scripts only, FR-020)
     - `narration` (optional object keyed by language code (`en`, `pl`, `de`, …), each a string ≤ 1000 chars, where an empty string keeps the step silent in that language; must contain an entry for every selected language; text for unselected languages is allowed and ignored; this cross-field rule is checked in code after schema validation)
+    - `skip: true` (optional, only beside `wait: <ms>` and nothing else: no narration, no subtitles; the wait really happens but its frames are cut from the video, decision 104; refused in a screenshots script)
     - `subtitles: false` (optional; hides this step's subtitle cue only, narration is still spoken, FR-021)
     - Example: `- fill: { selector: "#email", value: demo@example.com }`
   - Selectors are Playwright selector strings (CSS, `role=`, `text=`).
@@ -274,6 +279,7 @@ None identified by user.
   - viewport 1920×1080
   - `recordVideo` with size 1920×1080
   - `storageState` from the script, passed inline (omitted: no stored session)
+  - `httpCredentials` (with its `origin`) and `extraHTTPHeaders` from the script, as Playwright's context options of the same names (omitted: none)
   - `baseURL` from the script's `baseUrl`
 
   Each selected language is a separate recording, run sequentially in the order of `languages` (EN first by default), because narration lengths differ.
@@ -291,6 +297,7 @@ None identified by user.
   - `press: <key>` or `press: { key, selector }`: press the key, focused on `selector` if given.
   - `hover: <selector>`: hover the element.
   - `scroll: <selector>` or `scroll: { y }`: scroll the element into view, or scroll the window to `y`.
+  - `wait: { text }` or `wait: { idle }`: poll the page until the text is visible, or the viewport has been still for `idle` ms, at most `timeout` (FR-002); the same in render and in `explore_page`.
   - `wait: <ms>` or `wait: <selector>`: sleep `ms` (bounded by its own value, not by FR-008's 30 s), or wait until the selector is visible (30 s, FR-008).
 - **Acceptance criteria:**
   - Given `goto: /projects` and baseUrl `http://host.docker.internal:3000`, when executed, then the page URL is `http://host.docker.internal:3000/projects`.
@@ -307,10 +314,11 @@ None identified by user.
 - **Acceptance criteria:**
   - Given a narrated step with a 4000 ms clip and an action taking 500 ms, when executed, then the next step starts 4000 ms (±100 ms) after this step started.
   - Given an un-narrated step, when its action completes, then the next step starts immediately.
+  - Given a narrated step, then `wait: 20000` with `skip: true`, then another narrated step, when rendered, then the video is 20 s (±1 frame) shorter than the recording, and the second narration starts 20 s earlier in the video than it did in the recording, within ±100 ms of its picture (decision 104).
 
 ### FR-008: Step timeout & abort
 - **Implements:** BR-004
-- **Description:** Every page action and every `wait: <selector>` must use a 30 000 ms timeout; a declared `wait: <ms>` sleep is not a page action and is bounded by FR-002's limits instead (decision 92). On timeout or error, the system must:
+- **Description:** Every page action and every `wait: <selector>` must use a 30 000 ms timeout (a `wait: {text}` or `wait: {idle}` uses its own `timeout`, default 30 000 ms, decision 101); a declared `wait: <ms>` sleep is not a page action and is bounded by FR-002's limits instead (decision 92). On timeout or error, the system must:
   - stop the job,
   - close the browser,
   - delete the job's temp files,
@@ -323,7 +331,7 @@ None identified by user.
 - **Implements:** BR-002, NFR-002
 - **Description:** For each selected language, the system must use ffmpeg to:
   1. place every clip at its recorded step offset (`adelay`) and mix them into one track;
-  2. transcode the recording to H.264 MP4, 30 fps, 1920×1080, AAC audio;
+  2. transcode the recording to H.264 MP4, 30 fps, 1920×1080, AAC audio (a silent video, `audio: false`, has no audio stream at all and no clips, decision 103); a `skip` wait's frames are dropped in the same transcode, so the video is shorter by the skipped time (decision 104);
   3. mux them together;
   4. set the output duration to the video length;
   5. put a start card before the recording and an end card after it when the script sets `intro`/`outro` (decision 81), each shown for `durationMs` (default 3000 ms), scaled to fit 1920×1080 at 30 fps. The built-in card is an HTML page drawn by Chromium: the `intro` shows `meta.title` (or `name`) and `meta.description`, the `outro` shows a closing line in the language of the video (`en`: Thank you for watching, `pl`: Dziękujemy za uwagę, other languages: English) and the title. `title` and `subtitle` replace the text; `image` shows the picture instead, on a dark background where it does not fill the frame. Clip offsets are placed after the start card; the cards carry no narration;
@@ -332,6 +340,7 @@ None identified by user.
 - **Edge cases:** ffmpeg exits non-zero → job fails with `assembly failed (<lang>): <stderr last 20 lines>`. The card page cannot be drawn → the job fails with `build cards (<lang>): <message>` before the recording starts.
 - **Acceptance criteria:**
   - Given a successful recording, when assembled, then `ffprobe` reports h264, 1920×1080, 30 fps, and an aac stream.
+  - Given `audio: false` (or `--audio=false`), when rendered, then `ffprobe` reports one video stream and no audio stream, the synthesizer is never called and no voice is checked.
   - Given a script with no `intro` or `outro`, when rendered, then the video is the recording alone.
   - Given `intro: true` and `outro: true`, when rendered, then the video lasts the recording plus 6 s and its first and last 3 s are the built-in cards.
   - Given `intro: {image: assets/logo.png}` and `outro: false`, when rendered, then the first 3 s show that picture and the video ends with the recording.
@@ -345,14 +354,14 @@ None identified by user.
 
 ### FR-011: CLI
 - **Implements:** BP-003
-- **Description:** The `screencaster` binary must provide `screencaster render <script-path> [--lang en,pl] [--subtitles | --subtitles=false]` (`--lang` overrides the script's `languages`; `--subtitles`/`--subtitles=false` overrides the script's `subtitles` on/off, FR-021), which runs FR-001…FR-010 synchronously without touching the job queue. Exit code 0 on success, 1 on any failure. It prints on stderr a start summary (script, languages, voices, step count, output dir), the step progress, one line per phase and language with its elapsed time (narration, cards, recording, assembly) and an end summary (output paths, video durations, total time); a failed render prints `render failed after <time>` and then the error once. The paths of the videos go to stdout. The MCP server writes the same lines to its stderr log with the job id. For a screenshots script (FR-020) the step progress has no `[lang]` prefix and stdout lists the PNG paths.
+- **Description:** The `screencaster` binary must provide `screencaster render <script-path> [--lang en,pl] [--subtitles | --subtitles=false] [--audio | --audio=false]` (`--lang` overrides the script's `languages`; `--audio=false` renders a silent video, overriding the script's `audio`; `--subtitles`/`--subtitles=false` overrides the script's `subtitles` on/off, FR-021), which runs FR-001…FR-010 synchronously without touching the job queue. Exit code 0 on success, 1 on any failure. It prints on stderr a start summary (script, languages, voices, step count, output dir), the step progress, one line per phase and language with its elapsed time (narration, cards, recording, assembly) and an end summary (output paths, video durations, total time); a failed render prints `render failed after <time>` and then the error once. The paths of the videos go to stdout. The MCP server writes the same lines to its stderr log with the job id. For a screenshots script (FR-020) the step progress has no `[lang]` prefix and stdout lists the PNG paths.
 - **Acceptance criteria:**
   - Given a valid script, when `screencaster render` runs, then it prints the output path(s) and exits 0.
 
 ### FR-012: MCP tool `render_video`
 - **Implements:** BP-001, BR-008
 - **Description:** The `screencaster-mcp` binary (stdio transport, official `modelcontextprotocol/go-sdk`) must expose `render_video`.
-  - **Input:** `{ "script": string, "languages"?: string[], "subtitles"?: boolean }`; `script` is a path relative to the working dir (a path that resolves outside it → tool error `script must stay inside the working directory: <value>`), `languages` overrides the script's `languages` (BR-002), and `subtitles` overrides the script's `subtitles` on/off (FR-021).
+  - **Input:** `{ "script": string, "languages"?: string[], "subtitles"?: boolean, "audio"?: boolean }` (`audio: false` makes a silent video); `script` is a path relative to the working dir (a path that resolves outside it → tool error `script must stay inside the working directory: <value>`), `languages` overrides the script's `languages` (BR-002), and `subtitles` overrides the script's `subtitles` on/off (FR-021).
   - **Validation:** It must validate the script, its voices and its storageState (FR-001, FR-002) synchronously.
   - **On success:** It must insert a `queued` job and return `{ jobId, status: "queued", position }`.
   - **Tool description:** It must contain an example script and these rules: relative URLs only, narration text required for every selected language (`languages`, default `["en"]`), no login steps. It carries no JSON Schema text; it points to `get_script_schema` (FR-024, decision 96).
@@ -363,6 +372,7 @@ None identified by user.
 ### FR-013: MCP tool `get_render_status`
 - **Implements:** BP-001
 - **Description:** Input `{ "jobId": string }`. The tool must return `{ jobId, status, script, position?, outputs?, error?, createdAt, startedAt?, finishedAt? }`:
+  - `status` is `queued`, `running`, `succeeded`, `failed` or `cancelled`; a `cancelled` job has no `outputs` and no `error`.
   - `outputs` is `[{ lang, path, durationMs }]` when `succeeded`; for a screenshots job (FR-020) it is `[{ path }]`, with no `lang` or `durationMs`. `path` is relative to the project (working) directory, `/`-separated, in every layout (`.screencaster/<name>/output/<name>.en.<ts>.mp4`, `demos/output/...`, `demos/output/<name>/screenshots/01.png`), so the developer opens `<project>/<path>` on the host (decision 93). The store keeps absolute paths; a stored path outside the project is returned as stored. The CLI still prints absolute paths (FR-011).
   - `error` follows FR-008 when `failed`.
   - `position` is present when `queued`.
@@ -402,9 +412,9 @@ None identified by user.
 ### FR-017: MCP tool `explore_page`
 - **Implements:** BP-001, BR-010
 - **Description:** The `screencaster-mcp` server must expose `explore_page` so Claude Code can discover real selectors before writing a script.
-  - **Input:** `{ "url": string, "storageState"?: object, "actions"?: Step[] }`. `url` must be an absolute http(s) URL; the caller passes the demo's `baseUrl` joined with the path. `storageState` has the same inline shape as the script's. `actions` use the script step schema without `narration` (FR-002). The input schema holds no copy of the script schema (no `$defs`): `actions` is an array of objects and `storageState` an object, and the server checks both with the script's own parsers, so a bad step (the flat form of decision 70 included) or a bad cookie gets the error a script would (decision 96). The `url` is also the base for relative `goto` URLs inside `actions` (BR-010).
+  - **Input:** `{ "url": string, "storageState"?: object, "httpCredentials"?: object, "extraHTTPHeaders"?: object, "actions"?: Step[], "text"?: boolean, "screenshot"?: boolean }`. `text` and `screenshot` are off unless set (decision 102). `url` must be an absolute http(s) URL; the caller passes the demo's `baseUrl` joined with the path. `storageState`, `httpCredentials` and `extraHTTPHeaders` have the same inline shape and rules as the script's (`script.ParseAuth`; no message repeats a username, password or header value). `actions` use the script step schema without `narration` (FR-002). The input schema holds no copy of the script schema (no `$defs`): `actions` is an array of objects and `storageState` an object, and the server checks both with the script's own parsers, so a bad step (the flat form of decision 70 included) or a bad cookie gets the error a script would (decision 96). The `url` is also the base for relative `goto` URLs inside `actions` (BR-010).
   - **Behavior:** Launches a fresh, non-recorded Chromium context (1920×1080, the given storageState or none), navigates to `url`, runs `actions` in order with the FR-005 semantics and the 30 s timeout (no cursor animation, no typing delay), closes the browser, and returns the final page state.
-  - **Output:** `{ url, title, snapshot, truncated }`. `snapshot` is the page's accessibility tree as indented text. Each interactive element line includes its role, accessible name and a ready-to-use Playwright selector (e.g. `role=button[name="New project"]`). Capped at 50 000 characters (`truncated: true` if cut).
+  - **Output:** `{ url, title, snapshot, truncated }`. `snapshot` is the page's accessibility tree as indented text. Each interactive element line includes its role, accessible name and a ready-to-use Playwright selector (e.g. `role=button[name="New project"]`). Capped at 50 000 characters (`truncated: true` if cut). With `text: true` the output also has `text`, the page's visible text (`document.body.innerText`, DOM text only: a canvas has none), capped at 50 000 characters (`textTruncated: true` if cut). With `screenshot: true` the result carries a second content item, an `image/png` of the viewport cut down to 960 px wide (a 1920×1080 viewport gives 960×540); a PNG over 1 MiB is left out and `screenshotOmitted: true` is set. A call with neither flag returns exactly what it returned before.
   - **Stateless:** Every call starts from a fresh context. To inspect a page deeper in a flow, the caller passes the `actions` that reach it.
   - **Independence:** Runs immediately, outside the render queue. Concurrent explore calls run one at a time.
 - **Edge cases:** A relative `url` → tool error `url must be an absolute http or https URL: <url>`. An action fails or times out → tool error with step index, action, target and message (as FR-008), plus the snapshot of the page at the failure. A page with no accessible elements → empty snapshot, no error.
@@ -433,7 +443,7 @@ None identified by user.
   1. call `get_options` (its `hostAddress` is the host the app's URL is built on);
   2. interview the developer, one question per call (`AskUserQuestion`, 2-4 options, recommended first), skipping anything the description already answers and never guessing, in this order: topic and goal (first when there is no description; right after it, propose a task name and call `create_plan`, FR-023), audience, length, the app's address and login, languages (default EN) and a voice for each (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audio (narration yes or no) and subtitles, start and end cards, the card picture (the developer's file or a generated one), what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared. Replying "defaults" accepts the recommended answer for the remaining questions; a client without `AskUserQuestion` gets the same questions one per message;
   3. confirm the app answers with `check_url`, then explore it with `explore_page`;
-  4. fill `.screencaster/<name>/specs/<name>.md` (Read it first) with the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds), in the developer's language, with no `TODO` left and no secret (no cookies, localStorage, tokens or storageState: only whether a login is needed), and ask `Approve and build` or `Change something` before the first render; on a change, edit the file and ask again; after approval read the file again (the developer may have edited it; the file wins), set `Status: approved`, and write no YAML and call neither `render_video` nor `take_screenshots` unless it says so;
+  4. fill `.screencaster/<name>/specs/<name>.md` (Read it first) with the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds), in the developer's language, with no `TODO` left and no secret (no cookies, localStorage, tokens, storageState, password or header value: only whether a login is needed, and which kind), and ask `Approve and build` or `Change something` before the first render; on a change, edit the file and ask again; after approval read the file again (the developer may have edited it; the file wins), set `Status: approved`, and write no YAML and call neither `render_video` nor `take_screenshots` unless it says so;
   5. call `get_script_schema` and follow its JSON Schema, then write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, using as `name` the task name chosen for the plan (not in `existingDemos`, not `tmp`, `helpers` or `manual`); put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
   6. call `render_video`, poll `get_render_status`, and report the output paths;
   7. never show the YAML for approval (BR-005): the developer approves the storyboard and reviews the video.
@@ -507,6 +517,59 @@ None identified by user.
   - Given a client, when it calls `get_script_schema`, then the text equals the embedded schema byte for byte.
   - Given `tools/list`, when read, then no description or input schema contains the script's JSON Schema (`"$defs"`, `"$schema"`): `render_video` and `take_screenshots` point to `get_script_schema`, and `explore_page` takes loose `actions` and `storageState` that the server validates.
 
+### FR-025: MCP tool `wait_for_render`
+- **Implements:** BP-001
+- **Description:** The `screencaster-mcp` server must expose `wait_for_render` so a client waits for a job in one call instead of polling `get_render_status`.
+  - **Input:** `{ "jobId": string, "timeoutMs"?: integer }`; `timeoutMs` is 1–300000, default 30000; a value outside it is a tool error `timeoutMs must be between 1 and 300000: <n>` (never clamped).
+  - **Output:** the same object as `get_render_status` (FR-013). The call returns as soon as the job is `succeeded`, `failed` or `cancelled`; when `timeoutMs` passes first, it returns the job's current status (`queued` or `running`), not an error, and the client calls again. A failure carries the failing step exactly as FR-013 does.
+  - **Behavior:** the handler reads the job row about every 250 ms on the request goroutine (decision 99); it takes no lock and does not touch the worker.
+- **Edge cases:** Unknown `jobId` → tool error `job not found: <id>` (as FR-013).
+- **Acceptance criteria:**
+  - Given a running job that succeeds 2 s later, when `wait_for_render` is called, then it returns `succeeded` with the outputs once it does.
+  - Given a job still running when `timeoutMs` passes, when called, then the result is `running` and not a tool error.
+  - Given a failing job, when called, then `error` holds the step, action, target and message of FR-013.
+
+### FR-026: MCP tool `cancel_render`
+- **Implements:** BP-001, BR-004, BR-008
+- **Description:** The `screencaster-mcp` server must expose `cancel_render` so a client stops a job it no longer wants.
+  - **Input:** `{ "jobId": string }`. **Output:** `{ jobId, status }`.
+  - **Queued job:** it becomes `cancelled`, never starts, and the next queued job is unaffected (FIFO order of the rest unchanged).
+  - **Running job:** its context is cancelled: the browser closes, ffmpeg and Piper end, the job's temp files go, no MP4 or PNG is written (BR-004 abort path), the render lock is released and the next queued job runs. The call returns once the lock is free, after at most 10 s, with the job's status.
+  - **Too late:** a render that finished before the cancel took effect stays `succeeded`; publishing (moving the files into `outputDir`) is not cancellable, so a cancel that lands during it ends as `succeeded` too (decision 97).
+- **Edge cases:** Unknown `jobId` → tool error `job not found: <id>`. A job that already `succeeded` or `failed` → tool error `job already finished: <status>`. A `cancelled` job → `cancelled` again (idempotent). The CLI has no job and no cancel (interrupt it).
+- **Acceptance criteria:**
+  - Given a queued job behind a running one, when cancelled, then `get_render_status` reports `cancelled` and the job never renders.
+  - Given a running job, when cancelled, then it reports `cancelled` within a few seconds, `.screencaster/tmp/<jobId>/` is gone, nothing new is in `outputDir` and the next queued job starts.
+  - Given a `succeeded` job, when cancelled, then the tool error is `job already finished: succeeded`.
+
+### FR-027: MCP tool `mp4_to_gif`
+- **Implements:** BR-001, BR-006, BR-008, NFR-003
+- **Description:** The `screencaster-mcp` server must expose `mp4_to_gif`, which makes an animated GIF of an MP4 that is already rendered, because GitHub plays no MP4 in a README. It changes no script and no render; it uses ffmpeg only.
+  - **Input:** `{ "video": string, "width"?: int, "fps"?: int, "colors"?: int, "maxSizeMB"?: number, "start"?: number, "end"?: number }`. `video` is the MP4's path relative to the working dir and follows the same rules as `render_video`'s script path (a path that resolves outside it, symlinks included → tool error `video must stay inside the working directory: <value>`); it must be an `.mp4` file that exists. `width` 16–1920 (default 800), `fps` 1–30 (default 8), `colors` 2–256 (default 64), `maxSizeMB` > 0 (none by default), `start` ≥ 0 and `end` > `start` in seconds, `end` at most the video's length (a segment; default the whole video). A number outside its range → tool error `<name> must be between <lo> and <hi>: <value>`.
+  - **Behavior:** one ffmpeg run: `fps`, `scale=<width>:-1:flags=lanczos`, `palettegen` (stats_mode=diff, max_colors) and `paletteuse` (dither=none, diff_mode=rectangle) in one filter graph, `-an -sn -loop 0`. It runs inside the call, not in the queue, and takes the render lock without waiting: while a render holds it the call fails at once with `another render is running`. It encodes into `.screencaster/tmp/derive/`, then publishes with one rename.
+  - **Output:** `{ path, bytes }`; `path` is relative to the project, `<mp4 name without .mp4>.gif` next to the MP4 (`demos/output/x.en.<ts>.gif`).
+- **Edge cases:** The GIF exists already → tool error `output already exists: <path>` (BR-006: remove it first; it is never overwritten). The result is over `maxSizeMB` → the GIF is deleted and the error says `<name> is <n> MB, over maxSizeMB <m>: lower fps, width or colors, or cut a segment with start and end` (no automatic retry, so the result stays predictable). An encode that exceeds 5 minutes is stopped and nothing is published. A call that fails leaves no file in the project folder.
+- **Acceptance criteria:**
+  - Given a rendered `demos/output/x.en.<ts>.mp4`, when called with defaults, then `x.en.<ts>.gif` is beside it, `ffprobe` reports one `gif` video stream and no audio, and the GIF loops (`NETSCAPE2.0` extension).
+  - Given `start: 2, end: 5`, when called, then the GIF is about 3 s long.
+  - Given `maxSizeMB: 0.01` and a bigger result, when called, then a tool error is returned and no GIF exists.
+  - Given an existing `.gif`, when called, then a tool error is returned and the file is unchanged.
+  - Given a render in progress, when called, then the tool error is `another render is running` and no ffmpeg ran.
+
+### FR-028: MCP tool `contact_sheet`
+- **Implements:** BR-001, BR-006, BR-008, NFR-003
+- **Description:** The `screencaster-mcp` server must expose `contact_sheet`, which tiles frames of a rendered MP4 into one small JPEG, so a client can check the layout and flow of a render in image tokens instead of watching it.
+  - **Input:** `{ "video": string, "every"?: number, "width"?: int, "cols"?: int }`. `video` as in FR-027. `every` 0.5–600 seconds, rounded to a tenth; `width` of one frame 160–960 px (default 480); `cols` 1–6 (default 4), with `cols × width` at most 4096.
+  - **Interval:** a sheet holds at most 12 frames (`derive.MaxFrames`). With no `every` the interval is `max(5 s, duration/12)` rounded up to a tenth of a second, so any length fits (a 116 s video gets 9.7 s); an explicit `every` is never changed: over the cap it is a tool error `contact sheet would have <n> frames, over the 12 cap: use an interval of at least <s> s`.
+  - **Behavior:** frames at 0, `every`, 2·`every`, … below the video's length, one ffmpeg run (`fps=10/<tenths>`, `select`, `scale`, `tile`, one `mjpeg` image), laid out in rows of `cols` (a sheet with fewer frames than `cols` is no wider than its frames). Same lock, temp folder and publish as FR-027.
+  - **Output:** `{ path, frames, timestamps }`: `path` is `<mp4 name without .mp4>.sheet.jpg` next to the MP4, relative to the project; `timestamps` are the seconds each frame was taken at (the interval used shows in them).
+- **Edge cases:** As FR-027: an existing sheet, a held render lock, an input outside its range, a path outside the working dir.
+- **Acceptance criteria:**
+  - Given a 40 s MP4 and no parameters, when called, then the sheet has 8 frames in 2 rows of 4, `timestamps` is `[0, 5, …, 35]` and the JPEG is 4 × 480 px wide.
+  - Given a 116 s MP4 and no `every`, when called, then the sheet has 12 frames and `timestamps` step by 9.7.
+  - Given `every: 1` on a 40 s MP4, when called, then the tool error names `use an interval of at least 3.4 s` and nothing is written.
+  - Given `get_options`, when called, then `derivatives` lists the defaults of both tools, read from the constants the tools use.
+
 # Part III — Technical
 
 ## 13. Data Model
@@ -519,13 +582,14 @@ None identified by user.
 | demo_name | TEXT | yes | from script `name` | |
 | languages | TEXT | yes | JSON array of language codes | resolved per BR-002 |
 | subtitles | BOOLEAN | yes | | resolved per FR-021, like languages; default `false` |
-| status | TEXT | yes | `queued` \| `running` \| `succeeded` \| `failed` | |
+| audio | BOOLEAN | yes | | resolved per decision 103, like subtitles; default `true` (a job from before the column had narration) |
+| status | TEXT | yes | `queued` \| `running` \| `cancelled` \| `succeeded` \| `failed` | `cancelled` has no `outputs_json` and no `error_json`; a `jobs.db` from before it is rebuilt on open (decision 99) |
 | created_at | TEXT | yes | RFC 3339 UTC | FIFO order key |
 | started_at | TEXT | no | RFC 3339 UTC | |
 | finished_at | TEXT | no | RFC 3339 UTC | |
 | outputs_json | TEXT | no | JSON `[{lang,path,durationMs}]` | set on success |
 | error_json | TEXT | no | JSON `{step,lang,action,target,message}` | set on failure; `interrupted` uses `{message:"interrupted"}` |
-| script | TEXT | no | the YAML as validated by `render_video` | the job renders these bytes, not the file at run time; `NULL` in rows from before the column (fail with `job has no script snapshot`) and also once the job reaches `succeeded` or `failed` — the row itself is kept forever (BR-007), only the snapshot (which may carry a `storageState` with live cookies) is blanked at that point (security audit M4) |
+| script | TEXT | no | the YAML as validated by `render_video` | the job renders these bytes, not the file at run time; `NULL` in rows from before the column (fail with `job has no script snapshot`) and also once the job reaches `succeeded` or `failed` — the row itself is kept forever (BR-007), only the snapshot (which may carry a `storageState` with live cookies, `httpCredentials` or `extraHTTPHeaders`) is blanked at that point (security audit M4) |
 
 ### Files (no DB)
 - `demos/*.yaml` and `.screencaster/<name>/schema/<name>.yaml` (scripts, each with its own target settings; the second form is what `create_demo` writes, with the task's `helpers/` next to it), `<outputDir>/*.mp4` (default `demos/output/` for `demos/x.yaml`, `.screencaster/<name>/output/` for a task script), and for a screenshots script `<outputDir>/<name>/screenshots/NN.png` (FR-020).
@@ -533,7 +597,7 @@ None identified by user.
 - **Retention / deletion:** Forever; manual deletion only (BR-007).
 
 ## 14. Auth & Access Control
-N/A — confirmed by user (local single-user tool). Target-app auth is storageState only (BR-010).
+N/A — confirmed by user (local single-user tool). Target-app auth comes from the three inline secret fields, `storageState`, `httpCredentials` and `extraHTTPHeaders` (BR-010, decision 100).
 
 ## 15. Integrations
 | Service | Purpose | Data exchanged | Failure handling |
@@ -553,11 +617,11 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 ## 17. Non-Functional Requirements
 
 ### NFR-001: Render time
-- **Requirement:** Total job time must be ≤ 2× the combined duration of all output videos (all selected languages), measured on a Linux Docker host.
+- **Requirement:** Total job time must be ≤ 2× the combined duration of all output videos (all selected languages), measured on a Linux Docker host. A script with `skip` waits is outside this ratio by design: the skipped time costs render time and no video time (decision 104).
 - **Verification:** The e2e test logs job time and video durations and asserts the ratio.
 
 ### NFR-002: Video quality
-- **Requirement:** 1920×1080, 30 fps, H.264 + AAC, MP4. Source is Playwright `recordVideo` (accepted trade-off: lower bitrate than CDP screencast).
+- **Requirement:** 1920×1080, 30 fps, H.264 + AAC, MP4 (a silent video, `audio: false`, has no AAC stream: decision 103). Source is Playwright `recordVideo` (accepted trade-off: lower bitrate than CDP screencast).
 - **Verification:** ffprobe assertion in the e2e test.
 
 ### NFR-003: Offline TTS
@@ -613,7 +677,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 - **Definition of done:** The CLI e2e test passes inside the image, and a host app is reachable via host.docker.internal.
 
 ### M5: MCP server & queue
-- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / MCP setup), FR-017, FR-018, FR-019, FR-022, FR-023, FR-024.
+- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / MCP setup), FR-017, FR-018, FR-019, FR-022, FR-023, FR-024, FR-025, FR-026, FR-027, FR-028.
 - **Depends on:** M4
 - **Definition of done:** From Claude Code, a natural-language request produces an EN MP4, and asking for Polish adds a PL MP4. `explore_page` returns usable selectors, `/mcp__screencaster__create_demo` asks for languages and voices before rendering, three queued jobs run sequentially, and restart recovery is verified.
 
@@ -704,6 +768,17 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 | 94 | `get_options.hostAddress` is detected in Go at startup (`adapters/host`): `localhost` outside a container, else `host.docker.internal` if it resolves, else the default gateway from `/proc/net/route`, else `""`. New tool `check_url` (FR-022) makes one guarded GET with a Go HTTP client, restricted to the host, loopback and private addresses by a pure policy (`domain/netpolicy`), and is a named exception to NFR-003 beside `adapters/download`. Amends 79: the wrapper still sets no `--add-host`, but the server now reads the gateway for `hostAddress`. See ARCHITECTURE.md §16 decision 94. | The wrapper sets `SCREENCASTER_HOST_ADDRESS` (users without the wrapper get nothing); `check_url` through Chromium (slower, weaker redirect and IP control); allow any name that resolves to a private address (DNS for LLM-chosen names); no `check_url` | User choice. One answer for every client, and a check that fails with a cause instead of a render failing at step 1. |
 | 95 | The storyboard of a guided creation is saved to `.screencaster/<name>/specs/<name>.md`. New tool `create_plan` (FR-023) writes an empty template (`Status: draft`, TODO sections); Claude fills it, the developer approves with `AskUserQuestion` or edits the file, Claude re-reads it (the file wins) and sets `Status: approved`. Only then does the prompt write YAML or queue a render. The gate is in the `create_demo` prompt only; `render_video`, `take_screenshots`, `existingDemos` and `demos/*.yaml` are unchanged. `create_plan` refuses any existing task folder. Amends 89 (the storyboard lived only in chat). See ARCHITECTURE.md §16 decision 95. | A gate in `render_video` (couples render to a Markdown file, breaks existing task folders); the whole storyboard as tool input (second schema, large call); an approve tool (one line of state); a separate `app` package for the plan | User choice. The plan outlives the session and the developer can edit it; the server stays free of Markdown parsing. A model that ignores the prompt can still render a draft: accepted. |
 | 96 | The script's JSON Schema is returned by `get_script_schema` (FR-024) only; no tool description or input schema carries a copy. `explore_page`'s input schema drops the `$defs` copy and the server validates `actions` (`script.ParseSteps`) and `storageState` (`script.ParseStorageState`). `render_video` and `take_screenshots` keep their rules and the example and point to the tool; the `create_demo` prompt calls it before writing YAML. Amends 30 (the "reused in the tool description" clause) and overrides the §10.3 exclusion of a schema-only tool and the "separate validate/schema tools" alternative of 23: the tool returns text and validates nothing. See ARCHITECTURE.md §16 decision 96. | A `get_script_example(type)` tool too (YAGNI: the example stays in the `render_video` description); keep the copy in `explore_page` (a second copy, DRY); keep the schema in `render_video` for old clients (defeats the issue's goal) | User choice (issue #24). One copy of the schema, a tool list of about a tenth of the tokens, at the price of one extra call before writing YAML (the prompt makes it) and of `explore_page` learning a wrong shape from the error instead of from its input schema. |
+| 97 | `cancel_render` (FR-026) cancels a queued job at once (`queued → cancelled`) and a running one through its context (browser, ffmpeg and Piper end, temp files go, BR-004 abort path); only the worker writes a running job's `cancelled`, after `Render` returns, so a render that finished first stays `succeeded`. Publishing is not cancellable: a cancel during the last few ms of moving files into `outputDir` ends as `succeeded`. `cancelled` is a new terminal status with no outputs and no error. | Store `failed` + message `cancelled` (as `interrupted`); a cancel in publish that rolls back (more code in the one place that touches `outputDir`, and a screenshots rollback cannot restore overwritten PNGs); the handler writing the status | User choice (issue #14): a real `cancelled` status, and a simple publish. |
+| 98 | `wait_for_render` (FR-025) blocks until the job ends or `timeoutMs` passes (default 30000, 1–300000) and then returns the current status, not an error; no MCP notification. | An MCP notification on state change (clients support it poorly, harder to test); an error at the timeout | User choice (issue #13). |
+| 99 | The `jobs.status` CHECK lists `cancelled`; SQLite cannot alter a CHECK, so `Open` rebuilds a table whose schema does not name it, in one transaction (rows, rowid order and index kept). `Start` and `Finish` only change a `queued` and a `running` row, so a cancelled job is never resurrected. `wait_for_render` polls the row every 250 ms rather than adding a waiter registry to the worker. | Drop the CHECK (needs the same rebuild); a `sync.Cond` broadcast from the worker | Smallest change that keeps old `jobs.db` files working. |
+| 100 | HTTP basic auth and extra request headers are inline script fields, also inputs of `explore_page`. `httpCredentials` requires `origin` and is passed as Playwright's origin-scoped credentials; `extraHTTPHeaders` is validated in Go (token names, no control characters, reserved names incl. `cookie`) and sent by Playwright to every request of the context, third parties included (accepted and documented). No schema `pattern` or `enum` on secret fields, because the validator echoes the value; the rules live in `script` with value-free messages. A YAML syntax error keeps only its first line, so a password next to the fault is not echoed (this also fixes `storageState` cookies). The render start line does not announce auth. Amends BR-010, FR-001, FR-002, FR-004, FR-017, FR-019. | `Authorization: Basic` by hand in `extraHTTPHeaders` only; `${ENV}` references; a route filter that limits headers to one origin; an optional `origin` | User choice (issue #21): `origin` required. The smallest design: one struct and one parser, a field per layer. |
+| 101 | `wait` gains two object forms, `{ text, timeout? }` and `{ idle, timeout? }` (default timeout 30000 ms, max 300000 ms): `text` matches the page's visible DOM text (`innerText`, whitespace-normalised, case-sensitive substring; no OCR, no xterm buffer, no new dependency), `idle` compares a viewport screenshot byte for byte every 200 ms (caret hidden, animations and the cursor overlay left alone, so a looping animation times out). Both are page waits: a timeout fails the step with the visible text or the snapshot (BR-004). They count toward the 900000 ms cap at their `timeout`, their worst case (amends 92). The wait loops live in `domain/executor` on an injectable clock, shared by render and `explore_page`. | `GetByText` (case-insensitive, matches hidden elements); a perceptual diff or tolerance; OCR; hiding the cursor during probes; not counting them toward the cap | User choice (issue #12). Exact and testable with a fake page and clock. |
+| 102 | `explore_page` takes `text` and `screenshot` (both off by default, so a plain call is byte-identical). `text` returns `innerText` capped at 50 000 characters with its own `textTruncated`; `screenshot` returns the viewport as an `image/png` content item cut to 960 px wide by a standard-library box filter in `app/explorer`, or leaves it out above 1 MiB with `screenshotOmitted`. | `golang.org/x/image/draw` (a new module for one call); Chromium's device scale factor (changes the page); the xterm buffer | User choice (issue #23). No new dependency. |
+| 103 | `audio: false` (script key, `--audio`, `render_video`'s `audio`, resolved boolean stored on the job like `subtitles`, default 1 for old rows) renders a silent video: `-an`, no `anullsrc`, no TTS, no voice or narration-coverage check, no subtitles (silently off); `languages` still select one MP4 each. A script without the key is byte-identical to before, so a video with no narrated step still has its silent audio stream (NFR-002). A screenshots script accepts `audio` either way and ignores it (the decision 90 replay rule). | Silence when no step is narrated (changes old output); `languages: []`; a CLI-only flag | User choice (issue #15). |
+| 104 | `skip: true` on a `wait: <ms>` step cuts the wait from the video; the app still waits (the script clock and the 900000 ms cap are unchanged). The recorder's timeline quantises each cut to the 30 fps grid, maps every later clip offset and subtitle cue to cut-video time, and keeps the tail wait on the recording clock; the assembler drops the frames with one `select` and `setpts=N/30/TB` in the existing transcode (no second pass, no segment concat). No `speed`, no global `skipIdle`. The cut costs render time with no video time, so NFR-001's ratio can pass 2× for a script with long skips. | A second ffmpeg pass; `trim` + `concat` per segment; mapping in the assembler (a second copy of the arithmetic); a freezedetect-based skipIdle | User choice (issue #16: only `skip`). |
+| 105 | `mp4_to_gif` (FR-027) is a tool on a finished MP4, not a script key: one ffmpeg run (palettegen + paletteuse in one graph, `-an -sn -loop 0`), defaults 800 px / 8 fps / 64 colors, optional `maxSizeMB` that fails with a hint and deletes the file (no auto-retry), `start`/`end` to cut a segment. Output is `<mp4 name>.gif` next to the MP4 and never overwritten. | A `gif:` script key; both; an automatic retry at lower settings; animated WebP/APNG | User choice (issue #25). It also covers MP4s rendered before it existed. |
+| 106 | `contact_sheet` (FR-028) tiles frames into one JPEG, at most 12; with no `every` the interval widens to `max(5 s, duration/12)`, an explicit one over the cap is refused with the interval that fits; `timestamps` are returned. | A `preview_render` through a screenshots run; always refusing over the cap | User choice (issue #17): cheap in image tokens, defaults that work for any length. |
+| 107 | Both tools run synchronously in the call (no job kind), under a fail-fast render lock (`another render is running`), encode into `.screencaster/tmp/derive/` and publish with `renderer.PublishFile` (one rename, never an overwrite); one package `app/derive` holds the rules and the flow behind an `Encoder` port that `adapters/assembler` implements; their defaults are listed in `get_options.derivatives`. | Queueing them (a job kind the table does not have); a waiting lock (holds the MCP call for a render's length); no lock | A GIF or a sheet takes seconds; a killed process leaves nothing next to the video. |
 
 ## 21. Open Questions
 None.
@@ -716,5 +791,6 @@ None.
 | Job | One queued/running/completed render of a script, producing one MP4 per selected language. (Not limited to EN and PL; any language with an installed voice is rendered.) |
 | Card | The start (`intro`) or end (`outro`) picture of a video, 3 s by default: built in, or the developer's own `image`. Has no narration. |
 | storageState | Playwright storage state (cookies/localStorage) used to start a logged-in session. Written inline in the demo script (optional). |
+| httpCredentials, extraHTTPHeaders | HTTP basic authentication for one origin, and headers sent with every request. Written inline in the demo script (optional); secrets, like `storageState`. |
 | Screenshots script | A script with `type: screenshots`: the same steps, plus `screenshot` steps that each write a PNG to `<outputDir>/<name>/screenshots/`. No narration, languages, voices or cards (FR-020). |
 | Piper | Local open-source neural TTS engine. Voices and languages are pluggable via `/work/voices/*.onnx` files. |
