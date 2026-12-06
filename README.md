@@ -68,21 +68,13 @@ Full step-by-step flows, with variants and file layout: [docs/FLOWS.md](docs/FLO
 
 ## Claude Code (MCP)
 
-Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of the project folder (the one that holds `.screencaster/` and `demos/`), `<uid>:<gid>` with the output of `id -u` and `id -g`, and `<screencaster>` with the absolute path of this repo, which has the seccomp profile the Chromium sandbox needs (JSON does not run the shell, so type the numbers and paths):
+Register once, at user scope, so every project works with it. Replace `<screencaster>` with the absolute path of this repo (it holds the seccomp profile the Chromium sandbox needs):
 
-```json
-{
-  "mcpServers": {
-    "screencaster": {
-      "command": "docker",
-      "args": ["run", "-i", "--rm", "--init",
-               "--user", "<uid>:<gid>",
-               "--security-opt", "seccomp=<screencaster>/scripts/seccomp-chromium.json",
-               "-v", "<project>:/work", "screencaster", "screencaster-mcp"]
-    }
-  }
-}
+```bash
+claude mcp add --scope user screencaster -- sh -c 'exec docker run -i --rm --init --security-opt seccomp=<screencaster>/scripts/seccomp-chromium.json --user "$(id -u):$(id -g)" -v "$PWD":/work screencaster screencaster-mcp'
 ```
+
+`$PWD` is the folder Claude Code runs in, the one that holds `.screencaster/` and `demos/`; `sh -c` expands it at start, so each project mounts its own folder. Claude Code asks you to trust a new folder before it starts the server there.
 
 The `screencaster` image name comes from `make image`, or `docker tag ghcr.io/makuchpatryk/screencaster screencaster`.
 

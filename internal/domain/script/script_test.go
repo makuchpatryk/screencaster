@@ -728,7 +728,7 @@ func TestLanguages_doesNotAliasInput(t *testing.T) {
 }
 
 // Guards drift: the example shown in the render_video tool description must
-// pass the schema it is shown with.
+// pass the schema get_script_schema returns.
 func TestExampleYAML_isValid(t *testing.T) {
 	s, err := Parse(ExampleYAML())
 	if err != nil {
@@ -786,6 +786,53 @@ func TestParseSteps_appliesTheScriptRules(t *testing.T) {
 				t.Errorf("first pointer = %q, want %q", ve[0].Pointer, tt.wantPtr)
 			}
 		})
+	}
+}
+
+// explore_page's storageState goes through the script's own schema (decision
+// 96), so the cookie rule is the one the script gets (FR-017).
+func TestParseStorageState_appliesTheScriptRules(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantPtr string // empty: valid
+	}{
+		{"cookie with url", `{"cookies": [{"name": "s", "value": "1", "url": "http://x/"}]}`, ""},
+		{"cookie with domain and path", `{"cookies": [{"name": "s", "value": "1", "domain": "x", "path": "/"}]}`, ""},
+		{"origin with localStorage", `{"origins": [{"origin": "http://x", "localStorage": [{"name": "k", "value": "v"}]}]}`, ""},
+		{"empty object", `{}`, ""},
+		{"cookie without url or domain and path", `{"cookies": [{"name": "s", "value": "1"}]}`, "/storageState/cookies/0"},
+		{"unknown key", `{"tokens": []}`, "/storageState"},
+		{"not an object", `"x"`, "/storageState"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ss, err := ParseStorageState(json.RawMessage(tt.raw))
+			if tt.wantPtr == "" {
+				if err != nil || ss == nil {
+					t.Fatalf("ParseStorageState() = %v, %v, want a value", ss, err)
+				}
+				return
+			}
+			var ve failure.ValidationErrors
+			if !errors.As(err, &ve) {
+				t.Fatalf("ParseStorageState() = %v, want ValidationErrors", err)
+			}
+			if ve[0].Pointer != tt.wantPtr {
+				t.Errorf("first pointer = %q, want %q", ve[0].Pointer, tt.wantPtr)
+			}
+		})
+	}
+}
+
+func TestParseStorageState_decodesTheCookie(t *testing.T) {
+	ss, err := ParseStorageState(json.RawMessage(`{"cookies": [{"name": "s", "value": "1", "url": "http://x/", "httpOnly": true}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Cookie{Name: "s", Value: "1", URL: "http://x/", HTTPOnly: true}
+	if len(ss.Cookies) != 1 || ss.Cookies[0] != want {
+		t.Errorf("cookies = %#v, want [%#v]", ss.Cookies, want)
 	}
 }
 

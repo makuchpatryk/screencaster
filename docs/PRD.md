@@ -92,7 +92,7 @@ N/A — confirmed by user. The MVP is an internal tool. A future commercial vers
 ### BP-001: Create a demo via chat
 1. Developer writes a natural-language description in Claude Code (e.g. "show how to create a project and invite a user").
 2. Claude Code reads the app's address from `get_options.hostAddress`, confirms it answers with `check_url` (FR-022), then explores the running app with the `explore_page` tool (UF-003) to find real selectors.
-3. Claude Code writes `.screencaster/<demo>/schema/<demo>.yaml` following the schema embedded in the `render_video` tool description (decision 88). If the developer asked for Polish, it sets `languages: [en, pl]`.
+3. Claude Code writes `.screencaster/<demo>/schema/<demo>.yaml` following the JSON Schema that `get_script_schema` returns (FR-024, decisions 88 and 96). If the developer asked for Polish, it sets `languages: [en, pl]`.
 4. Claude Code calls `render_video` with the script path (optionally `languages`) and receives a job ID, or a validation error to fix and retry.
 5. Claude Code polls `get_render_status` until the status is `succeeded` or `failed`.
 6. On `succeeded`, Claude Code reports the MP4 path(s). On `failed`, it reports the failing step, fixes the YAML and re-submits.
@@ -159,7 +159,7 @@ None identified by user.
 - Commercial / multi-tenant version.
 
 ### 10.3 Out of Scope
-- A schema/validation-only MCP tool or CLI command.
+- A validation-only MCP tool or CLI command (`get_script_schema` returns the schema text only and validates nothing: FR-024, decision 96).
 - Login steps in scripts, sensitive-data masking.
 - Formats other than 16:9 1920×1080 MP4 (no vertical, no square), apart from the PNG screenshots of FR-020 (decision 72); no other image format, size or scale.
 - Multi-audio-track MP4s; languages without a Piper voice; automatic translation by the tool itself (Claude writes the narration text).
@@ -355,7 +355,7 @@ None identified by user.
   - **Input:** `{ "script": string, "languages"?: string[], "subtitles"?: boolean }`; `script` is a path relative to the working dir (a path that resolves outside it → tool error `script must stay inside the working directory: <value>`), `languages` overrides the script's `languages` (BR-002), and `subtitles` overrides the script's `subtitles` on/off (FR-021).
   - **Validation:** It must validate the script, its voices and its storageState (FR-001, FR-002) synchronously.
   - **On success:** It must insert a `queued` job and return `{ jobId, status: "queued", position }`.
-  - **Tool description:** It must contain the full JSON Schema of the script format, an example script, and these rules: relative URLs only, narration text required for every selected language (`languages`, default `["en"]`), no login steps.
+  - **Tool description:** It must contain an example script and these rules: relative URLs only, narration text required for every selected language (`languages`, default `["en"]`), no login steps. It carries no JSON Schema text; it points to `get_script_schema` (FR-024, decision 96).
 - **Acceptance criteria:**
   - Given an invalid script, when called, then a tool error lists all validation errors and no job row is created.
   - Given a job already running, when called with a valid script, then the new job is `queued` with `position: 1`.
@@ -392,8 +392,8 @@ None identified by user.
 
   The working dir is `/work`. The image's last `USER` is a fixed, unprivileged `65532:65532` (security audit M8): a `docker run` with no `--user` runs as that uid/gid instead of root. Chromium's sandbox is always on; in Docker this needs the tracked seccomp profile shipped alongside the image (`scripts/seccomp-chromium.json`), passed with `--security-opt seccomp=<path>` (security audit M1).
 
-  The README must document this Claude Code `.mcp.json` entry:
-  - command: `docker run -i --rm --init --user <uid>:<gid> --security-opt seccomp=<path to seccomp-chromium.json> -v <project>:/work screencaster screencaster-mcp`
+  The README must document this Claude Code entry, registered once at user scope (`claude mcp add --scope user`), so every project uses it:
+  - command: `sh -c 'exec docker run -i --rm --init --user "$(id -u):$(id -g)" --security-opt seccomp=<path to seccomp-chromium.json> -v "$PWD":/work screencaster screencaster-mcp'`, where `$PWD` is the session's folder (the project)
 - **Acceptance criteria:**
   - Given the image, when started with the command above from Claude Code, then `render_video`, `get_render_status`, `explore_page` and `get_options` are listed as tools, and the prompt `create_demo` is listed.
   - Given the image, when started with no `--security-opt seccomp=...`, then the render fails with the Chromium sandbox error and no partial output, rather than falling back to an unsandboxed launch.
@@ -402,7 +402,7 @@ None identified by user.
 ### FR-017: MCP tool `explore_page`
 - **Implements:** BP-001, BR-010
 - **Description:** The `screencaster-mcp` server must expose `explore_page` so Claude Code can discover real selectors before writing a script.
-  - **Input:** `{ "url": string, "storageState"?: object, "actions"?: Step[] }`. `url` must be an absolute http(s) URL; the caller passes the demo's `baseUrl` joined with the path. `storageState` has the same inline shape as the script's. `actions` use the script step schema without `narration` (FR-002). The `url` is also the base for relative `goto` URLs inside `actions` (BR-010).
+  - **Input:** `{ "url": string, "storageState"?: object, "actions"?: Step[] }`. `url` must be an absolute http(s) URL; the caller passes the demo's `baseUrl` joined with the path. `storageState` has the same inline shape as the script's. `actions` use the script step schema without `narration` (FR-002). The input schema holds no copy of the script schema (no `$defs`): `actions` is an array of objects and `storageState` an object, and the server checks both with the script's own parsers, so a bad step (the flat form of decision 70 included) or a bad cookie gets the error a script would (decision 96). The `url` is also the base for relative `goto` URLs inside `actions` (BR-010).
   - **Behavior:** Launches a fresh, non-recorded Chromium context (1920×1080, the given storageState or none), navigates to `url`, runs `actions` in order with the FR-005 semantics and the 30 s timeout (no cursor animation, no typing delay), closes the browser, and returns the final page state.
   - **Output:** `{ url, title, snapshot, truncated }`. `snapshot` is the page's accessibility tree as indented text. Each interactive element line includes its role, accessible name and a ready-to-use Playwright selector (e.g. `role=button[name="New project"]`). Capped at 50 000 characters (`truncated: true` if cut).
   - **Stateless:** Every call starts from a fresh context. To inspect a page deeper in a flow, the caller passes the `actions` that reach it.
@@ -434,7 +434,7 @@ None identified by user.
   2. interview the developer, one question per call (`AskUserQuestion`, 2-4 options, recommended first), skipping anything the description already answers and never guessing, in this order: topic and goal (first when there is no description; right after it, propose a task name and call `create_plan`, FR-023), audience, length, the app's address and login, languages (default EN) and a voice for each (from `get_options`, default marked; a required choice when `defaultVoice` is `null`), audio (narration yes or no) and subtitles, start and end cards, the card picture (the developer's file or a generated one), what to show and avoid and, only when the demo needs a mock environment, whether its helper files are for this task only (default) or shared. Replying "defaults" accepts the recommended answer for the remaining questions; a client without `AskUserQuestion` gets the same questions one per message;
   3. confirm the app answers with `check_url`, then explore it with `explore_page`;
   4. fill `.screencaster/<name>/specs/<name>.md` (Read it first) with the storyboard in plain language (title, audience, length, languages, audio, cards, numbered scenes with the on-screen action, the narration line and the seconds), in the developer's language, with no `TODO` left and no secret (no cookies, localStorage, tokens or storageState: only whether a login is needed), and ask `Approve and build` or `Change something` before the first render; on a change, edit the file and ask again; after approval read the file again (the developer may have edited it; the file wins), set `Status: approved`, and write no YAML and call neither `render_video` nor `take_screenshots` unless it says so;
-  5. write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, using as `name` the task name chosen for the plan (not in `existingDemos`, not `tmp`, `helpers` or `manual`); put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
+  5. call `get_script_schema` and follow its JSON Schema, then write `.screencaster/<name>/schema/<name>.yaml` with `languages`, `voices` (only when different from the default) and `meta`, using as `name` the task name chosen for the plan (not in `existingDemos`, not `tmp`, `helpers` or `manual`); put mock environments and card pictures in `.screencaster/<name>/helpers/` (shared: `.screencaster/helpers/`), refer to them as `../helpers/<file>` (shared: `../../helpers/<file>`), serve a mock only on the Docker bridge address (never on all interfaces) and stop it when the job ends;
   6. call `render_video`, poll `get_render_status`, and report the output paths;
   7. never show the YAML for approval (BR-005): the developer approves the storyboard and reviews the video.
 - **Acceptance criteria:**
@@ -496,6 +496,16 @@ None identified by user.
   - Given `Bad_Name`, `a/b`, a 65-character name, `tmp`, `helpers` or `manual`, when called, then a tool error is returned and nothing is written.
   - Given `.screencaster/<name>` as a symlink to a folder outside the project, when called with that name, then a tool error is returned and nothing is written there.
   - Given the template, when read, then it holds no cookies, localStorage, tokens or storageState, only the instruction not to write them.
+
+### FR-024: MCP tool `get_script_schema`
+- **Implements:** BP-001
+- **Description:** The `screencaster-mcp` server must expose `get_script_schema` so a client reads the script's JSON Schema on demand instead of carrying it in every tool description (issue #24, decision 96).
+- **Input:** none.
+- **Output:** the embedded `script.schema.json` as one text content, the same bytes `script.Parse` validates against. No output schema.
+- **Edge cases:** none; the tool reads no file and has no error path.
+- **Acceptance criteria:**
+  - Given a client, when it calls `get_script_schema`, then the text equals the embedded schema byte for byte.
+  - Given `tools/list`, when read, then no description or input schema contains the script's JSON Schema (`"$defs"`, `"$schema"`): `render_video` and `take_screenshots` point to `get_script_schema`, and `explore_page` takes loose `actions` and `storageState` that the server validates.
 
 # Part III — Technical
 
@@ -603,7 +613,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 - **Definition of done:** The CLI e2e test passes inside the image, and a host app is reachable via host.docker.internal.
 
 ### M5: MCP server & queue
-- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / `.mcp.json`), FR-017, FR-018, FR-019, FR-022, FR-023.
+- **Includes:** FR-012, FR-013, FR-014, FR-015, FR-016 (README / MCP setup), FR-017, FR-018, FR-019, FR-022, FR-023, FR-024.
 - **Depends on:** M4
 - **Definition of done:** From Claude Code, a natural-language request produces an EN MP4, and asking for Polish adds a PL MP4. `explore_page` returns usable selectors, `/mcp__screencaster__create_demo` asks for languages and voices before rendering, three queued jobs run sequentially, and restart recovery is verified.
 
@@ -641,7 +651,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 | 27 | host.docker.internal in baseUrl (+ host-gateway flag on Linux) | --network host, remote only | User choice |
 | 28 | Go + playwright-go | TypeScript (recommended), C#, Python, Go+chromedp | User choice; Node driver still bundled |
 | 29 | Go workspace: core, cli, mcp modules | Single module | User choice. Superseded by ARCHITECTURE decision 67 (one module). |
-| 30 | JSON Schema + santhosh-tekuri/jsonschema | Struct validation | Same schema reused in MCP tool description |
+| 30 | JSON Schema + santhosh-tekuri/jsonschema | Struct validation | Same schema reused by the `get_script_schema` tool (was: in the MCP tool description; amended by 96) |
 | 31 | Official MCP go-sdk | mark3labs/mcp-go | User choice |
 | 32 | modernc.org/sqlite | mattn/go-sqlite3 | No cgo |
 | 33 | Playwright recordVideo | CDP screencast | User choice; accepted lower bitrate |
@@ -693,6 +703,7 @@ N/A — confirmed by user (local single-user tool). Target-app auth is storageSt
 | 93 | `get_render_status` returns `outputs[].path` relative to the project (working) directory in every layout; `jobs.db` keeps the absolute path the worker produced (conversion at the MCP presentation edge). A stored path outside the working directory is returned unchanged; the CLI output stays absolute (FR-011). Amends FR-013. See ARCHITECTURE.md §16 decision 93. | Store relative paths (a migration, and the worker, logs and CLI need absolute ones); a second `hostPath` field via a wrapper env | User choice. The developer opens `<project>/<path>` whatever the container mount; no schema change. |
 | 94 | `get_options.hostAddress` is detected in Go at startup (`adapters/host`): `localhost` outside a container, else `host.docker.internal` if it resolves, else the default gateway from `/proc/net/route`, else `""`. New tool `check_url` (FR-022) makes one guarded GET with a Go HTTP client, restricted to the host, loopback and private addresses by a pure policy (`domain/netpolicy`), and is a named exception to NFR-003 beside `adapters/download`. Amends 79: the wrapper still sets no `--add-host`, but the server now reads the gateway for `hostAddress`. See ARCHITECTURE.md §16 decision 94. | The wrapper sets `SCREENCASTER_HOST_ADDRESS` (users without the wrapper get nothing); `check_url` through Chromium (slower, weaker redirect and IP control); allow any name that resolves to a private address (DNS for LLM-chosen names); no `check_url` | User choice. One answer for every client, and a check that fails with a cause instead of a render failing at step 1. |
 | 95 | The storyboard of a guided creation is saved to `.screencaster/<name>/specs/<name>.md`. New tool `create_plan` (FR-023) writes an empty template (`Status: draft`, TODO sections); Claude fills it, the developer approves with `AskUserQuestion` or edits the file, Claude re-reads it (the file wins) and sets `Status: approved`. Only then does the prompt write YAML or queue a render. The gate is in the `create_demo` prompt only; `render_video`, `take_screenshots`, `existingDemos` and `demos/*.yaml` are unchanged. `create_plan` refuses any existing task folder. Amends 89 (the storyboard lived only in chat). See ARCHITECTURE.md §16 decision 95. | A gate in `render_video` (couples render to a Markdown file, breaks existing task folders); the whole storyboard as tool input (second schema, large call); an approve tool (one line of state); a separate `app` package for the plan | User choice. The plan outlives the session and the developer can edit it; the server stays free of Markdown parsing. A model that ignores the prompt can still render a draft: accepted. |
+| 96 | The script's JSON Schema is returned by `get_script_schema` (FR-024) only; no tool description or input schema carries a copy. `explore_page`'s input schema drops the `$defs` copy and the server validates `actions` (`script.ParseSteps`) and `storageState` (`script.ParseStorageState`). `render_video` and `take_screenshots` keep their rules and the example and point to the tool; the `create_demo` prompt calls it before writing YAML. Amends 30 (the "reused in the tool description" clause) and overrides the §10.3 exclusion of a schema-only tool and the "separate validate/schema tools" alternative of 23: the tool returns text and validates nothing. See ARCHITECTURE.md §16 decision 96. | A `get_script_example(type)` tool too (YAGNI: the example stays in the `render_video` description); keep the copy in `explore_page` (a second copy, DRY); keep the schema in `render_video` for old clients (defeats the issue's goal) | User choice (issue #24). One copy of the schema, a tool list of about a tenth of the tokens, at the price of one extra call before writing YAML (the prompt makes it) and of `explore_page` learning a wrong shape from the error instead of from its input schema. |
 
 ## 21. Open Questions
 None.

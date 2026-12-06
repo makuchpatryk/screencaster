@@ -139,8 +139,8 @@ func (s *Subtitles) UnmarshalJSON(data []byte) error {
 
 // StorageState is the session the browser starts with, in the shape of
 // Playwright's context.storageState(). The tags are Playwright's, so adapters/browser
-// can hand it over by a JSON round trip. omitempty keeps unset fields out of the
-// JSON, which the explore_page input schema is inferred from.
+// can hand it over by a JSON round trip. omitempty keeps unset fields out of
+// that JSON.
 type StorageState struct {
 	Cookies []Cookie `json:"cookies,omitempty"`
 	Origins []Origin `json:"origins,omitempty"`
@@ -182,8 +182,7 @@ type Meta struct {
 // schema's enum. get_options offers them (FR-018).
 var Audiences = []string{"release-notes", "sales", "marketing"}
 
-// SchemaJSON returns the embedded JSON Schema, for the render_video tool
-// description.
+// SchemaJSON returns the embedded JSON Schema, for the get_script_schema tool.
 func SchemaJSON() []byte { return schemaJSON }
 
 // ExampleYAML returns the embedded example script, for the render_video tool
@@ -364,6 +363,27 @@ func ParseSteps(raw []json.RawMessage) ([]Step, error) {
 		return nil, err
 	}
 	return s.Steps, nil
+}
+
+// ParseStorageState checks a loose storageState (explore_page input) against
+// the script's own rules, the schema's cookie and origin checks included, and
+// decodes it. Pointers read /storageState/... like a script's.
+func ParseStorageState(raw json.RawMessage) (*StorageState, error) {
+	// A placeholder name and one goto satisfy the script's required fields;
+	// only the storageState is being checked (as in ParseSteps).
+	data, err := json.Marshal(struct {
+		Name         string           `json:"name"`
+		StorageState json.RawMessage  `json:"storageState"`
+		Steps        []map[string]any `json:"steps"`
+	}{"explore", raw, []map[string]any{{"goto": "http://explore.invalid/"}}})
+	if err != nil {
+		return nil, fmt.Errorf("encode storageState: %w", err)
+	}
+	s, err := Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	return s.StorageState, nil
 }
 
 // baseURLRemovedHint is the one message a script with a top-level baseUrl

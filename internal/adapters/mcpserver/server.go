@@ -59,7 +59,7 @@ type Deps struct {
 
 type handlers struct{ Deps }
 
-// New returns the MCP server with its seven tools and one prompt.
+// New returns the MCP server with its eight tools and one prompt.
 func New(d Deps, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: version},
 		&mcp.ServerOptions{Logger: slog.Default()})
@@ -67,6 +67,10 @@ func New(d Deps, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{Name: "render_video", Description: renderDescription()}, h.renderVideo)
 	mcp.AddTool(s, &mcp.Tool{Name: "take_screenshots", Description: screenshotsDescription()}, h.takeScreenshots)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "get_script_schema",
+		Description: "The JSON Schema of the YAML script format (video and screenshots scripts). Read it before writing a script for render_video or take_screenshots.",
+	}, scriptSchema)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_render_status",
 		Description: "Status of a render job: queued (with position), running, succeeded (with output paths, relative to the project directory) or failed (with the failing step).",
@@ -109,8 +113,8 @@ func New(d Deps, version string) *mcp.Server {
 	return s
 }
 
-// renderDescription is built from the embedded schema and example, so the
-// tool text cannot drift from what validation accepts (CODE_QUALITY, DRY).
+// renderDescription carries the rules and the embedded example (a test keeps
+// it valid). The schema is not here: get_script_schema returns it (decision 96).
 func renderDescription() string {
 	return "Queue a narrated demo video. `script` is the path of a YAML script relative to the project directory; " +
 		"`languages` (e.g. [\"en\",\"pl\"]) overrides the script's `languages` (default [\"en\"]). " +
@@ -121,12 +125,12 @@ func renderDescription() string {
 		"- Every goto is an absolute http(s) URL on the app's address, which `get_options` returns as `hostAddress`, for example http://<hostAddress>:3000/projects. A relative path is rejected.\n" +
 		"- Every narrated step needs narration text for every selected language.\n" +
 		"- No login steps: authentication comes from the script's optional `storageState`.\n\n" +
-		"Script format (JSON Schema):\n" + string(script.SchemaJSON()) + "\n\n" +
+		"Script format: JSON Schema from get_script_schema.\n\n" +
 		"Example script:\n" + string(script.ExampleYAML())
 }
 
-// screenshotsDescription points at render_video's schema instead of repeating
-// it, and shows the screenshots example (a test keeps it valid).
+// screenshotsDescription points at get_script_schema instead of repeating the
+// schema, and shows the screenshots example (a test keeps it valid).
 func screenshotsDescription() string {
 	return "Queue PNG screenshots of the app instead of a video. `script` is the path of a YAML script with `type: screenshots`, " +
 		"relative to the project directory. Each `screenshot` step captures a PNG (the viewport, the full page, one element or a clip region, " +
@@ -134,7 +138,7 @@ func screenshotsDescription() string {
 		"A rerun overwrites those files and removes numbered shots it no longer produces. There is no narration, language, voice, card or subtitle track (`subtitles: false` is accepted and does nothing). " +
 		"The script is validated now; on success the job is queued and its id and queue position are returned. " +
 		"Poll `get_render_status` with the id: its outputs list the PNG paths, relative to the project directory. " +
-		"The full script schema is in render_video's description.\n\n" +
+		"The script format (JSON Schema) is in get_script_schema.\n\n" +
 		"Example script:\n" + string(script.ExampleScreenshotsYAML())
 }
 
@@ -222,6 +226,14 @@ func (h handlers) enqueue(ctx context.Context, scriptPath string, languages []st
 	return renderOut{JobID: id, Status: string(jobs.Queued), Position: pos}, nil
 }
 
+// ---- get_script_schema ----
+
+// scriptSchema returns the embedded schema as text, the one place it is
+// offered (decision 96). Out is any, so the tool has no output schema.
+func scriptSchema(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(script.SchemaJSON())}}}, nil, nil
+}
+
 // ---- get_render_status ----
 
 type statusIn struct {
@@ -300,47 +312,25 @@ func (h handlers) renderStatus(ctx context.Context, _ *mcp.CallToolRequest, in s
 // ---- explore_page ----
 
 type exploreIn struct {
-	URL          string               `json:"url"`
-	StorageState *script.StorageState `json:"storageState,omitempty"`
-	Actions      []json.RawMessage    `json:"actions,omitempty"` // decoded by script.ParseSteps
+	URL          string            `json:"url"`
+	StorageState json.RawMessage   `json:"storageState,omitempty"` // decoded by script.ParseStorageState
+	Actions      []json.RawMessage `json:"actions,omitempty"`      // decoded by script.ParseSteps
 }
 
-// exploreSchema is explore_page's input schema. A step's action is an
-// interface, so the schema is not inferred from exploreIn: actions and
-// storageState point at the script schema's own definitions, and the tool
-// accepts exactly the step form a script does (CODE_QUALITY, DRY).
-var exploreSchema = mustExploreSchema()
-
-func mustExploreSchema() json.RawMessage {
-	var doc struct {
-		Defs json.RawMessage `json:"$defs"`
-	}
-	if err := json.Unmarshal(script.SchemaJSON(), &doc); err != nil {
-		panic(err) // the embedded schema is valid JSON (script tests)
-	}
-	b, err := json.Marshal(map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"required":             []string{"url"},
-		"properties": map[string]any{
-			"url": map[string]any{"type": "string", "description": "absolute http(s) URL of the page to open"},
-			"storageState": map[string]any{
-				"$ref":        "#/$defs/storageState",
-				"description": "Playwright storage state (cookies, localStorage) to start logged in, same shape as the script's storageState; omit for a logged-out session",
-			},
-			"actions": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"$ref": "#/$defs/step"},
-				"description": "script steps to replay before the snapshot, in the script's step form (narration is ignored)",
-			},
-		},
-		"$defs": doc.Defs,
-	})
-	if err != nil {
-		panic(err)
-	}
-	return b
-}
+// exploreSchema is explore_page's input schema. It holds no copy of the script
+// schema (decision 96): actions and storageState are loose objects, and
+// explorePage checks them with the script's own parsers, so a bad shape gets
+// the error a script would (CODE_QUALITY, DRY). The form is in get_script_schema.
+var exploreSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["url"],
+  "properties": {
+    "url": {"type": "string", "description": "absolute http(s) URL of the page to open"},
+    "storageState": {"type": "object", "description": "Playwright storage state (cookies, localStorage) to start logged in, same shape as the script's storageState; omit for a logged-out session"},
+    "actions": {"type": "array", "items": {"type": "object"}, "description": "script steps to replay before the snapshot, in the script's step form (narration is ignored); the form is in get_script_schema"}
+  }
+}`)
 
 type exploreOut struct {
 	URL       string `json:"url"`
@@ -354,11 +344,19 @@ func (h handlers) explorePage(ctx context.Context, _ *mcp.CallToolRequest, in ex
 	if err != nil {
 		return nil, exploreOut{}, err
 	}
+	// The input schema no longer checks the storageState, so the script's rules
+	// run here.
+	var state *script.StorageState
+	if len(in.StorageState) > 0 {
+		if state, err = script.ParseStorageState(in.StorageState); err != nil {
+			return nil, exploreOut{}, err
+		}
+	}
 	if !script.AbsoluteHTTP(in.URL) {
 		return nil, exploreOut{}, fmt.Errorf("url must be an absolute http or https URL: %s", in.URL)
 	}
 	out, err := h.Explorer.Explore(ctx, explorer.Input{
-		StorageState: in.StorageState, URL: in.URL, Actions: actions,
+		StorageState: state, URL: in.URL, Actions: actions,
 	})
 	var f *failure.Failure
 	if errors.As(err, &f) {
