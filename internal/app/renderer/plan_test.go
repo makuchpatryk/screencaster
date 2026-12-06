@@ -696,3 +696,41 @@ func TestPrepare_taskCardImageOutsideWorkDirIsRefused(t *testing.T) { // decisio
 		t.Errorf("Prepare() error = %v, want %v", err, want)
 	}
 }
+
+func TestIsReservedTask(t *testing.T) { // decision 88
+	for name, want := range map[string]bool{
+		"tmp": true, "helpers": true, "manual": true,
+		"invite-user": false, "": false, "Tmp": false,
+	} {
+		if got := IsReservedTask(name); got != want {
+			t.Errorf("IsReservedTask(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestPathInside(t *testing.T) { // M3: the symlink case is in symlink_test.go
+	dir, files := workDir("")
+	tests := []struct {
+		name, p, want, err string
+	}{
+		{"relative inside", ".screencaster/x", work + "/.screencaster/x", ""},
+		{"absolute inside", work + "/a/b", work + "/a/b", ""},
+		{"the work dir itself", ".", work, ""},
+		{"parent refused", "../x", "", "name must stay inside the working directory: ../x"},
+		{"absolute outside refused", "/etc/passwd", "", "name must stay inside the working directory: /etc/passwd"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := PathInside(files, dir, "name", tt.p)
+			if tt.err != "" {
+				if err == nil || err.Error() != tt.err {
+					t.Fatalf("PathInside() error = %v, want %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Errorf("PathInside() = %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+}

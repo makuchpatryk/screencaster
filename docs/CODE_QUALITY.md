@@ -73,6 +73,7 @@ Each piece of knowledge has one authoritative place. Two blocks that merely look
 | Explicit-wait limits (one wait, per-script total) | `script.MaxWaitMs`, `script.MaxTotalWaitMs`; the schema `maximum` is held equal to `MaxWaitMs` by a test |
 | Job statuses and transitions | typed constants in `app/jobs`. Nothing else compares status strings |
 | Audience values | `script.Audiences`; a test keeps it equal to the schema enum |
+| Task name rule, the reserved task names and the in-work-dir path check | `script.NamePattern` / `ValidName` (a test keeps the pattern equal to the schema's `name.pattern`), `renderer.IsReservedTask` (also used by `Prepare`), `renderer.PathInside` (also under `ScriptPath`); `create_plan` calls all three and repeats none |
 | How the real tools are wired (ffmpeg, recorder, cards, file system) | `wire.NewDeps`, called by both mains |
 
 - Derive, don't copy: tool description from the embedded schema, `get_options` voices from the directory scan, job `position` from a SQL count.

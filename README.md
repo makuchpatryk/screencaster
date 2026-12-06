@@ -48,6 +48,24 @@ steps:
 
 More (login cookies, intro/outro cards, screenshots, voices): [docs/PRD.md](docs/PRD.md).
 
+## How it works
+
+```mermaid
+flowchart TD
+    A[Your app, listening on 0.0.0.0] --> B{Who writes the script?}
+    B -->|You| C[Write demos/name.yaml]
+    B -->|Claude Code| D["/create_demo: interview, explore, storyboard"]
+    D --> C2[Claude writes the YAML]
+    C --> E{How to render?}
+    C2 --> E
+    E -->|CLI| F[screencaster render]
+    E -->|MCP| G[render_video, then get_render_status]
+    F --> H[(MP4 per language)]
+    G --> H
+```
+
+Full step-by-step flows, with variants and file layout: [docs/FLOWS.md](docs/FLOWS.md).
+
 ## Claude Code (MCP)
 
 Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of the project folder (the one that holds `.screencaster/` and `demos/`), `<uid>:<gid>` with the output of `id -u` and `id -g`, and `<screencaster>` with the absolute path of this repo, which has the seccomp profile the Chromium sandbox needs (JSON does not run the shell, so type the numbers and paths):
@@ -68,7 +86,7 @@ Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of 
 
 The `screencaster` image name comes from `make image`, or `docker tag ghcr.io/makuchpatryk/screencaster screencaster`.
 
-Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render. `get_render_status` gives output paths relative to the project folder, so a video is at `<project>/<path>` on your machine.
+Prompt: `/mcp__screencaster__create_demo [description]`. It keeps each demo it makes in `.screencaster/<name>/`: the script in `schema/`, the videos in `output/` and any mock environment or card picture in `helpers/`. Scripts elsewhere, such as `demos/*.yaml`, work as before and write to `output/` next to them. The prompt interviews you one question at a time and shows a storyboard (scenes, narration, seconds) to approve before the first render. The storyboard is saved as the plan `.screencaster/<name>/specs/<name>.md` (made by the `create_plan` tool, editable by hand); nothing is written or rendered until it says `Status: approved`. `get_render_status` gives output paths relative to the project folder, so a video is at `<project>/<path>` on your machine.
 
 ## Chromium sandbox
 
@@ -82,7 +100,7 @@ Chromium's own sandbox is on by default (decision 83) and never falls back to `-
 
 ## Docs
 
-[PRD](docs/PRD.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [CODE_QUALITY](docs/CODE_QUALITY.md)
+[PRD](docs/PRD.md) · [FLOWS](docs/FLOWS.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [CODE_QUALITY](docs/CODE_QUALITY.md)
 
 ## Development
 

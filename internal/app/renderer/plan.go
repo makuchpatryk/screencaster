@@ -40,6 +40,10 @@ const (
 // helpers folder, manual is a developer scratch folder.
 var reservedTaskNames = []string{"tmp", "helpers", "manual"}
 
+// IsReservedTask reports whether name is a .screencaster folder that is not a
+// task, so no demo may use it (decision 88).
+func IsReservedTask(name string) bool { return slices.Contains(reservedTaskNames, name) }
+
 // taskOf reports whether demoDir is <workDir>/.screencaster/<task>/schema and
 // names the task. The check is on path text and anchored on workDir, so a
 // .screencaster elsewhere or a deeper schema/sub folder is not a task.
@@ -158,7 +162,7 @@ func Prepare(req Request, catalog voices.Catalog, files Files) (Plan, error) {
 	if task, isTask := taskOf(req.WorkDir, demoDir); isTask {
 		defaultOut = taskDefaultOutDir
 		switch {
-		case slices.Contains(reservedTaskNames, task):
+		case IsReservedTask(task):
 			errs = append(errs, failure.ValidationError{Pointer: "/name", Message: "task folder name is reserved: " + task})
 		case s.Name != task:
 			errs = append(errs, failure.ValidationError{Pointer: "/name", Message: "name must equal its task folder: " + task})
@@ -379,9 +383,16 @@ func outsideWorkDir(field, value string) string {
 // files elsewhere in the container. The CLI does not use it: a developer may
 // name any script (Request.ScriptPath).
 func ScriptPath(files Files, workDir, p string) (string, error) {
+	return PathInside(files, workDir, "script", p)
+}
+
+// PathInside checks that a path from tool input stays inside workDir, symlinks
+// resolved (M3), and returns it absolute. The error names field, e.g. "name
+// must stay inside the working directory: <p>".
+func PathInside(files Files, workDir, field, p string) (string, error) {
 	abs, ok := within(files, workDir, p)
 	if !ok {
-		return "", errors.New(outsideWorkDir("script", p))
+		return "", errors.New(outsideWorkDir(field, p))
 	}
 	return abs, nil
 }

@@ -1,5 +1,5 @@
 // Package mcpserver registers the MCP tools and the create_demo prompt
-// (FR-012, FR-013, FR-017, FR-018, FR-019). It maps use-case results to tool
+// (FR-012, FR-013, FR-017, FR-018, FR-019, FR-023). It maps use-case results to tool
 // results and holds no render logic or SQL (CODE_QUALITY, Separation).
 package mcpserver
 
@@ -59,7 +59,7 @@ type Deps struct {
 
 type handlers struct{ Deps }
 
-// New returns the MCP server with its six tools and one prompt.
+// New returns the MCP server with its seven tools and one prompt.
 func New(d Deps, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: version},
 		&mcp.ServerOptions{Logger: slog.Default()})
@@ -91,6 +91,13 @@ func New(d Deps, version string) *mcp.Server {
 		Name:        "get_options",
 		Description: "Installed languages and voices (with defaults), audiences, names of existing demos, and `hostAddress`: the address the app's browser reaches the developer's machine by, to use in every goto and explore_page url. Call before asking the developer what to render.",
 	}, h.options)
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "create_plan",
+		Description: "Create the plan of a new demo before its storyboard: `.screencaster/<name>/specs/<name>.md`, an empty template with `Status: draft` and TODO sections, in the demo's task folder. " +
+			"`name` is the task name (lowercase letters, digits, hyphens; not tmp, helpers or manual; not in `existingDemos`). " +
+			"Fails without writing when the task folder already exists; the error names its specs/<name>.md if there is one, to read and continue. " +
+			"Fill the file with your file tools; never write secrets into it. The server never reads it back.",
+	}, h.createPlan)
 
 	s.AddPrompt(&mcp.Prompt{
 		Name:        "create_demo",

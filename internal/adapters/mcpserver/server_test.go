@@ -201,7 +201,7 @@ func TestServer_listsToolsAndPrompt(t *testing.T) {
 		}
 	}
 	slices.Sort(tools)
-	if want := []string{"check_url", "explore_page", "get_options", "get_render_status", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
+	if want := []string{"check_url", "create_plan", "explore_page", "get_options", "get_render_status", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
 		t.Errorf("tools = %v, want %v", tools, want)
 	}
 
@@ -679,7 +679,7 @@ func TestPrompt_createDemo(t *testing.T) {
 		"1. Call `get_options`",
 		"2. Interview the developer, one question per call with `AskUserQuestion`",
 		"3. Call `check_url` with the app's URL",
-		"4. Write the storyboard in plain language",
+		"4. Write the storyboard into the plan",
 		"5. Write the demo to `.screencaster/<name>/schema/<name>.yaml`",
 		"6. Call `render_video`",
 		"7. If the developer wants screenshots",
@@ -719,6 +719,35 @@ func TestPrompt_createDemo(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("prompt lacks %q", want)
 		}
+	}
+	// The plan file and its gate (FR-023, decision 95): created right after
+	// the topic, filled and approved in the file, and nothing is written or
+	// queued before it says approved.
+	for _, want := range []string{
+		"Right after the topic, propose a task name",
+		"call `create_plan` with it",
+		"Read that file and continue from it",
+		"propose another name",
+		"Read `.screencaster/<name>/specs/<name>.md`, then fill every section",
+		"leave no `TODO`",
+		"Never write cookies, localStorage, tokens or a storageState into specs/<name>.md",
+		"read specs/<name>.md again (the developer may have edited it; the file wins)",
+		"change its line to `Status: approved`",
+		"Write no YAML and call neither `render_video` nor `take_screenshots` unless specs/<name>.md says `Status: approved`",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	// create_plan comes before the app is explored, and both before the first
+	// render; the gate comes before the YAML is written.
+	prev := -1
+	for _, want := range []string{"call `create_plan` with it", "explore_page", "Status: approved", "5. Write the demo to", "6. Call `render_video`"} {
+		i := strings.Index(got, want)
+		if i < 0 || i <= prev {
+			t.Errorf("%q missing or out of order in the prompt (at %d, previous at %d)", want, i, prev)
+		}
+		prev = i
 	}
 	for _, old := range []string{"Ask the developer once", "in a single message"} {
 		if strings.Contains(got, old) {
@@ -787,6 +816,8 @@ func TestHandlers_writeNothingToStdout(t *testing.T) {
 	e.call(t, "check_url", map[string]any{"url": "http://" + testHostAddress + ":3000/"})
 	e.call(t, "check_url", map[string]any{"url": "/relative"})
 	e.call(t, "explore_page", map[string]any{"url": "http://app/"})
+	e.call(t, "create_plan", map[string]any{"name": "quiet-demo"})
+	e.call(t, "create_plan", map[string]any{"name": "quiet-demo"}) // refused: the folder exists
 	if _, err := e.cs.GetPrompt(context.Background(), &mcp.GetPromptParams{Name: "create_demo"}); err != nil {
 		t.Fatal(err)
 	}
