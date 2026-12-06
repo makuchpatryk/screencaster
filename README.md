@@ -48,6 +48,24 @@ steps:
 
 More (login cookies, intro/outro cards, screenshots, voices): [docs/PRD.md](docs/PRD.md).
 
+## How it works
+
+```mermaid
+flowchart TD
+    A[Your app, listening on 0.0.0.0] --> B{Who writes the script?}
+    B -->|You| C[Write demos/name.yaml]
+    B -->|Claude Code| D["/create_demo: interview, explore, storyboard"]
+    D --> C2[Claude writes the YAML]
+    C --> E{How to render?}
+    C2 --> E
+    E -->|CLI| F[screencaster render]
+    E -->|MCP| G[render_video, then get_render_status]
+    F --> H[(MP4 per language)]
+    G --> H
+```
+
+Full step-by-step flows, with variants and file layout: [docs/FLOWS.md](docs/FLOWS.md).
+
 ## Claude Code (MCP)
 
 Add to the project's `.mcp.json`. Replace `<project>` with the absolute path of the project folder (the one that holds `.screencaster/` and `demos/`), `<uid>:<gid>` with the output of `id -u` and `id -g`, and `<screencaster>` with the absolute path of this repo, which has the seccomp profile the Chromium sandbox needs (JSON does not run the shell, so type the numbers and paths):
