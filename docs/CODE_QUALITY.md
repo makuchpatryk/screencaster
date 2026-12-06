@@ -29,7 +29,7 @@ Prefer the boring solution. Add a dependency or abstraction only when the plain 
 Build for the PRD, not for what might come.
 
 - Delete code with no caller: unused functions, struct fields, config keys, schema properties.
-- Keep PRD §10.3 out: login steps, masking, other formats, cloud TTS, web UI, auto-deletion, CI-triggered renders, schema-only tool. PNG screenshots are the one format in (decision 72): no JPEG, other sizes, device scale or several annotations per shot.
+- Keep PRD §10.3 out: login steps, masking, other formats, cloud TTS, web UI, auto-deletion, CI-triggered renders, a validation-only tool (`get_script_schema` only returns the schema text, decision 96). PNG screenshots are the one format in (decision 72): no JPEG, other sizes, device scale or several annotations per shot.
 - Keep PRD §10.2 out: slides between steps, overlays in videos, multi-tenancy (the start and end cards are in, decision 63; overlays are in for screenshots only, decision 74, with fixed colours and placement and no styling options). No hooks "for later" beyond what ARCHITECTURE §15 already names.
 - No second TTS engine (the `tts.Engine` seam is ready for one), browser, storage backend or output format. Only languages are open-ended (BR-002).
 - `Recorder`, `Shooter`, `Synthesizer`, `Assembler`, `Cards` and `Files` (in `app/renderer`), `Store` (in `app/jobs`) and `Page`/`Session` (in `domain/executor`/`domain/recorder`/`domain/shooter`) exist as test seams, not for swapping Chromium, ffmpeg, SQLite or the disk. No interface without a test seam. **Deviation:** `tts.Engine` is also a deliberate swap seam for the TTS engine (Decision 65, user choice); it is two methods, with a static switch to pick the adapter.
@@ -44,8 +44,8 @@ Each piece of knowledge has one authoritative place. Two blocks that merely look
 
 | Knowledge | Lives in |
 |---|---|
-| Script format (fields, enums, limits) | `internal/domain/script/script.schema.json`, embedded in `domain/script`. Same text feeds validation and the `render_video` tool description |
-| Step format (one action key per step and its shape) | `$defs/step` in the schema; the `explore_page` input schema points at it instead of inferring one from Go types |
+| Script format (fields, enums, limits) | `internal/domain/script/script.schema.json`, embedded in `domain/script`. Same text feeds validation and the `get_script_schema` tool |
+| Step format (one action key per step and its shape) | `$defs/step` in the schema; `explore_page` takes loose `actions` and checks them with `script.ParseSteps`, so its input schema holds no copy (decision 96) |
 | Cross-field script rules (narration per selected language; `screenshot` steps and the video-only fields tied to `type`) | `domain/script`: `Validate`, and `checkType` run by `Parse` so `explore_page` actions are covered too |
 | Language selection, override > script > `["en"]` (BR-002) | one function, called by CLI, MCP validation and worker |
 | Voice resolution rules (BR-011) | `domain/voices`, over a provider's `Catalog` |
@@ -76,9 +76,9 @@ Each piece of knowledge has one authoritative place. Two blocks that merely look
 | Task name rule, the reserved task names and the in-work-dir path check | `script.NamePattern` / `ValidName` (a test keeps the pattern equal to the schema's `name.pattern`), `renderer.IsReservedTask` (also used by `Prepare`), `renderer.PathInside` (also under `ScriptPath`); `create_plan` calls all three and repeats none |
 | How the real tools are wired (ffmpeg, recorder, cards, file system) | `wire.NewDeps`, called by both mains |
 
-- Derive, don't copy: tool description from the embedded schema, `get_options` voices from the directory scan, job `position` from a SQL count.
+- Derive, don't copy: `get_script_schema` returns the embedded schema, no copy in any description or input schema, `get_options` voices from the directory scan, job `position` from a SQL count.
 - Extract on the third occurrence, and only if the copies change for the same reason.
-- Guard drift with tests: the example script in the tool description validates and passes the `explore_page` input schema, built-in voice names (`piper.Defaults`) match the files baked into the image, every built-in voice language has a closing line.
+- Guard drift with tests: the example script in the tool description validates, and `explore_page` actions and storageState go through `ParseSteps` and `ParseStorageState`, built-in voice names (`piper.Defaults`) match the files baked into the image, every built-in voice language has a closing line.
 - The recorder and explorer both launch Chromium but differ in recording and visuals. Don't merge them. The executor's `Mode{Visuals}` is the one deliberate shared flag (ARCHITECTURE §7).
 
 ## Separation of concerns

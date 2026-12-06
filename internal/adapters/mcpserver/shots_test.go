@@ -36,7 +36,7 @@ func TestTakeScreenshots_descriptionPointsAtRenderVideoAndShowsTheExample(t *tes
 		"<outputDir>/<name>/screenshots/01.png",
 		"overwrites",
 		"get_render_status",
-		"render_video's description",
+		"get_script_schema",
 		strings.SplitN(string(script.ExampleScreenshotsYAML()), "\n", 2)[0], // the example's name line
 	} {
 		if !strings.Contains(desc, want) {

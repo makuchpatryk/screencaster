@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"screencaster/internal/adapters/osfs"
@@ -201,13 +200,13 @@ func TestServer_listsToolsAndPrompt(t *testing.T) {
 		}
 	}
 	slices.Sort(tools)
-	if want := []string{"check_url", "create_plan", "explore_page", "get_options", "get_render_status", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
+	if want := []string{"check_url", "create_plan", "explore_page", "get_options", "get_render_status", "get_script_schema", "render_video", "take_screenshots"}; !slices.Equal(tools, want) {
 		t.Errorf("tools = %v, want %v", tools, want)
 	}
 
-	// FR-012: schema, example and the three rules, derived from domain/script.
+	// FR-012: example and the three rules, and the pointer to the schema tool.
 	for _, want := range []string{
-		strings.TrimSpace(string(script.SchemaJSON()))[:20],
+		"get_script_schema",
 		"name: create-project",
 		"Every goto is an absolute http(s) URL",
 		"narration text for every selected language",
@@ -215,6 +214,12 @@ func TestServer_listsToolsAndPrompt(t *testing.T) {
 	} {
 		if !strings.Contains(renderDesc, want) {
 			t.Errorf("render_video description lacks %q", want)
+		}
+	}
+	// Decision 96: no copy of the schema in a description.
+	for _, bad := range []string{`"$defs"`, `"$schema"`} {
+		if strings.Contains(renderDesc, bad) {
+			t.Errorf("render_video description carries schema text %s", bad)
 		}
 	}
 
@@ -227,6 +232,15 @@ func TestServer_listsToolsAndPrompt(t *testing.T) {
 	}
 	if !slices.Equal(prompts, []string{"create_demo"}) {
 		t.Errorf("prompts = %v, want [create_demo]", prompts)
+	}
+}
+
+// FR-024: the tool returns the embedded schema, byte for byte, and takes no input.
+func TestGetScriptSchema_returnsTheEmbeddedSchema(t *testing.T) {
+	e := newEnv(t)
+	res := e.call(t, "get_script_schema", map[string]any{})
+	if res.IsError || text(res) != string(script.SchemaJSON()) {
+		t.Errorf("get_script_schema = %v, %d bytes, want the %d embedded bytes", res.IsError, len(text(res)), len(script.SchemaJSON()))
 	}
 }
 
@@ -829,18 +843,35 @@ func TestHandlers_writeNothingToStdout(t *testing.T) {
 	}
 }
 
-// Guards drift: every step of the example script, the form the render_video
-// description teaches, passes explore_page's input schema, and a step in the
-// old flat form does not (decision 70).
-func TestExploreSchema_acceptsTheScriptStepForm(t *testing.T) {
-	var schema jsonschema.Schema
+// Decision 96: explore_page's input schema holds no copy of the script schema.
+func TestExploreSchema_hasNoCopyOfTheScriptSchema(t *testing.T) {
+	for _, bad := range []string{`$defs`, `$ref`} {
+		if strings.Contains(string(exploreSchema), bad) {
+			t.Errorf("explore_page input schema contains %s", bad)
+		}
+	}
+	var schema struct {
+		Properties struct {
+			Actions struct {
+				Type  string `json:"type"`
+				Items struct {
+					Type string `json:"type"`
+				} `json:"items"`
+			} `json:"actions"`
+		} `json:"properties"`
+	}
 	if err := json.Unmarshal(exploreSchema, &schema); err != nil {
 		t.Fatal(err)
 	}
-	resolved, err := schema.Resolve(nil)
-	if err != nil {
-		t.Fatal(err)
+	if a := schema.Properties.Actions; a.Type != "array" || a.Items.Type != "object" {
+		t.Errorf("actions = %+v, want an array of objects", a)
 	}
+}
+
+// Guards drift: every step of the example script, the form the render_video
+// description teaches, passes script.ParseSteps, the check explore_page runs
+// in place of the schema it no longer carries.
+func TestExplorePage_acceptsTheExampleSteps(t *testing.T) {
 	ex, err := script.Parse(script.ExampleYAML())
 	if err != nil {
 		t.Fatal(err)
@@ -849,16 +880,39 @@ func TestExploreSchema_acceptsTheScriptStepForm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var steps []any
-	if err := json.Unmarshal(stepsJSON, &steps); err != nil {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(stepsJSON, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if err := resolved.Validate(map[string]any{"url": "http://app/", "actions": steps}); err != nil {
-		t.Errorf("example steps rejected: %v", err)
+	if steps, err := script.ParseSteps(raw); err != nil || len(steps) != len(ex.Steps) {
+		t.Errorf("ParseSteps(example steps) = %d steps, %v, want %d", len(steps), err, len(ex.Steps))
 	}
-	old := map[string]any{"url": "http://app/", "actions": []any{map[string]any{"action": "click", "selector": "#a"}}}
-	if err := resolved.Validate(old); err == nil {
-		t.Error("old step form accepted")
+}
+
+// Decision 70 and 96: the input schema lets any object through, so the flat
+// step form and a bad storageState are refused by the server, with the error a
+// script gets, and no browser is launched.
+func TestExplorePage_badActionsAndStorageStateAreToolErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"flat step form", map[string]any{"actions": []map[string]any{{"action": "click", "selector": "#a"}}}, "old step form"},
+		{"cookie without url or domain and path", map[string]any{"storageState": map[string]any{"cookies": []map[string]any{{"name": "s", "value": "1"}}}}, "/storageState/cookies/0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			tt.args["url"] = "http://app/projects"
+			res := e.call(t, "explore_page", tt.args)
+			if !res.IsError || !strings.Contains(text(res), tt.want) {
+				t.Errorf("got %v %q, want an error containing %q", res.IsError, text(res), tt.want)
+			}
+			if len(e.launched) != 0 {
+				t.Errorf("a browser was launched: %+v", e.launched)
+			}
+		})
 	}
 }
 
